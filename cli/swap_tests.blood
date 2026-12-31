@@ -1,0 +1,12 @@
+namespace bugcut
+
+test "a plain stand-in is short, a shaped one keeps length, sign, punctuation and leading zeros" {
+    assert stand_in("'Ada Lovelace'", 0, false) == "'a'"
+    assert stand_in("'x'", 27, false) == "'b27'"
+    assert stand_in("812", 1, false) == "2"
+    assert stand_in("8.25", 1, false) == "2.5"
+    assert stand_in("'01234'", 0, true) == "'01111'"
+    assert stand_in("'Ada-7 é'", 1, true) == "'Bbb-2 é'"
+    assert stand_in("-812", 0, true) == "-111"
+    assert stand_in("X'00FF10'", 0, true) == "X'111111'"
+}

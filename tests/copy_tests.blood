@@ -1,0 +1,147 @@
+/// The original: it is only read, every sound database works, and nothing appears beside it.
+namespace bugcut_tests
+
+const USERS: str = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT);"
+const INDEX: str = "CREATE UNIQUE INDEX u ON users(email);\n"
+
+/// 98 rows, 48 pairs.
+fn pairs() -> str { "${upto(98)} INSERT INTO users(email) SELECT 'SECRET' || (i % 50) FROM n;" }
+
+/// Runs bugcut on a.db in this folder of the test. The database and its -wal file may not change, and no file may appear or go.
+/// SQLite keeps the -shm file up to date for every program that opens the database, so what is in that one doesn't count.
+fn on_original(folder: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    put("m.sql", INDEX)?
+    let look = "ls $folder; cksum $folder/a.db $folder/a.db-wal 2>/dev/null"
+    let before = sh(look)?.out
+    let r = bugcut("$folder/a.db --migration m.sql")?
+    want("the original's folder", sh(look)?.out, before)
+    want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    r
+}
+
+fn right_case(r: Ran) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    ended(r, 1)
+    want("size", size(r), "1/2/1")
+    want("the case", shown("case.sql")?, "UNIQUE constraint failed: users.email")
+    lacks("the case", read("case.sql")?, "SECRET")
+}
+
+test "a plain database" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o")?
+        make("o/a.db", "$USERS ${pairs()}")?
+        right_case(on_original("o")?)?
+    }
+}
+
+test "a WAL database that another program has open" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o; mkfifo in")?
+        put("fill.sql", "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; $USERS ${pairs()} SELECT 'ready';\n")?
+        put("m.sql", INDEX)?
+        let r = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; ls o > before; \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; ls o > after; exec 3>&-; wait; cmp before after && exit $$code")?
+        right_case(r)?
+        want("files", read("before")?, "a.db\na.db-shm\na.db-wal\n")
+    }
+}
+
+test "a WAL database with its -wal file left, closed, or with only -shm" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o left closed shm; mkfifo in")?
+        put("fill.sql", "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; $USERS ${pairs()} SELECT 'ready';\n")?
+        let _ = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; cp o/a.db o/a.db-wal left/; echo 'PRAGMA wal_checkpoint(TRUNCATE); SELECT 1111;' >&3; while ! grep -q 1111 said; do sleep 0.05; done; cp o/a.db closed/; cp o/a.db o/a.db-shm shm/; exec 3>&-; wait")?
+        for folder in ["left", "closed", "shm"] { right_case(on_original(folder)?)? }
+    }
+}
+
+test "a WAL database that a program with exclusive locking holds" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o; mkfifo in")?
+        put("fill.sql", "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; $USERS ${pairs()} SELECT 'ready';\n")?
+        put("m.sql", INDEX)?
+        let r = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; ls o > before; \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; ls o > after; exec 3>&-; wait; cmp before after && exit $$code")?
+        right_case(r)?
+        want("files", read("before")?, "a.db\na.db-wal\n")
+    }
+}
+
+test "a database that changes while it is copied is refused" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o; mkfifo in")?
+        put("fill.sql", "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; $USERS ${upto(200000)} INSERT INTO users(email) SELECT 'SECRET' || i FROM n; SELECT 'ready';\n")?
+        put("m.sql", INDEX)?
+        let r = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; yes \"INSERT INTO users(email) VALUES('SECRET more');\" >&3 & sleep 0.2; \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; kill %2 $$!; exec 3>&-; wait; exit $$code")?
+        ended(r, 2)
+        holds("stderr", r.err, "the database changed while it was being copied")
+    }
+}
+
+test "a busy database is refused after five seconds, and a journal that a killed program left is no obstacle" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o; mkfifo in")?
+        // a cache of five pages: the half-done update is in the file already
+        put("fill.sql", "PRAGMA cache_size=5; PRAGMA cache_spill=5; $USERS ${upto(5000)} INSERT INTO users(email) SELECT 'SECRET' || (i % 480) || printf('%.200c', 'x') FROM n; BEGIN; UPDATE users SET email = 'half ' || id; SELECT 'ready';\n")?
+        put("m.sql", INDEX)?
+        let busy = sh("sqlite3 o/a.db < in > said & p=$$!; exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; kill -9 $$p; exec 3>&-; exit $$code")?
+        ended(busy, 2)
+        holds("stderr", busy.err, "the database is busy")
+        want("files", sh("ls o")?.out, "a.db\na.db-journal\n")
+        right_case(on_original("o")?)?
+    }
+}
+
+test "a damaged database is refused" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o")?
+        make("o/a.db", "PRAGMA journal_mode=WAL; $USERS ${upto(3000)} INSERT INTO users(email) SELECT i || printf('%.200c', 'x') FROM n;")?
+        let _ = sh("dd if=/dev/zero of=o/a.db bs=4096 seek=20 count=4 conv=notrunc 2>/dev/null")?
+        let r = on_original("o")?
+        ended(r, 2)
+        holds("stderr", r.err, "the database is damaged")
+    }
+}
+
+test "rows that break a rule of their own table are no damage" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o")?
+        make("o/a.db", "PRAGMA journal_mode=WAL; $USERS ${pairs()} CREATE TABLE odd(id INTEGER PRIMARY KEY, a TEXT, b INTEGER CHECK (b > 0)); PRAGMA ignore_check_constraints=ON; INSERT INTO odd VALUES(1, NULL, 5), (2, 'x', -5); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE odd(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b INTEGER CHECK (b > 0))' WHERE name = 'odd';")?
+        right_case(on_original("o")?)?
+    }
+}
+
+test "a bug that needs a row which breaks its own table's rule ends without an answer" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE odd(id INTEGER PRIMARY KEY, a TEXT); INSERT INTO odd VALUES(1, NULL), (2, 'x'); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE odd(id INTEGER PRIMARY KEY, a TEXT NOT NULL)' WHERE name = 'odd';")?
+        put("m.sql", "CREATE TABLE o2(id INTEGER PRIMARY KEY, a TEXT NOT NULL);\nINSERT INTO o2 SELECT id, a FROM odd;\n")?
+        let r = bugcut("a.db --migration m.sql")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive")
+        want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+    }
+}
+
+test "a full-text index that lags behind its table is no damage" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o")?
+        make("o/a.db", "PRAGMA journal_mode=WAL; $USERS ${pairs()} CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); CREATE VIRTUAL TABLE nx USING fts4(content=\"notes\", body); INSERT INTO notes VALUES(1, 'one'), (2, 'two'); INSERT INTO nx(docid, body) SELECT id, body FROM notes; UPDATE notes SET body = 'three' WHERE id = 2;")?
+        right_case(on_original("o")?)?
+    }
+}
+
+test "a UTF-16 database keeps its encoding" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o")?
+        make("o/a.db", "PRAGMA encoding='UTF-16le'; $USERS ${pairs()}")?
+        right_case(on_original("o")?)?
+        holds("the case", read("case.sql")?, "PRAGMA encoding='UTF-16le';")
+    }
+}
+
+test "a link to the database works, with the -wal file beside the real one" {
+    provide { std.sys.Host } {
+        let _ = sh("mkdir o links; mkfifo in")?
+        put("fill.sql", "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; $USERS ${pairs()} SELECT 'ready';\n")?
+        let _ = sh("sqlite3 o/b.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; mkdir real; cp o/b.db o/b.db-wal real/; ln -s ../real/b.db links/a.db; exec 3>&-; wait")?
+        right_case(on_original("links")?)?
+    }
+}

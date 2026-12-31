@@ -1,0 +1,112 @@
+/// SQL that is hard to cut: double-quoted text, and every kind of table and key.
+namespace bugcut_tests
+
+test "a cut column never turns into text" {
+    provide { std.sys.Host } {
+        // the CHECK works only where double quotes may hold text, so bugcut has to allow it, and then "code" must not become the word code
+        let sql = "CREATE TABLE item(id INTEGER PRIMARY KEY, code TEXT, kind TEXT CHECK (kind <> \"none\")); ${upto(1000)} INSERT INTO item SELECT i, iif(i IN (500, 900), 'SECRET', 'SECRET' || i), 'k' FROM n;"
+        let r = migrate(sql, "CREATE TABLE i2(id INTEGER PRIMARY KEY, code TEXT UNIQUE);\nINSERT INTO i2(\"id\", \"code\") SELECT \"id\", \"code\" FROM item;\n", "")?
+        ended(r, 1)
+        want("size", size(r), "1/2/2")
+        holds("the case", read("case.sql")?, "\"item\"(\"id\", \"code\")")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
+test "the report says when double-quoted words are read as text" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE item(id INTEGER PRIMARY KEY, code TEXT, state TEXT CHECK (state <> \"SECRETSTATE\")); ${upto(1000)} INSERT INTO item SELECT i, 'c' || (i % 990), 'ok' FROM n;"
+        let r = migrate(sql, "CREATE TABLE i2(id INTEGER PRIMARY KEY, code TEXT UNIQUE, state TEXT);\nINSERT INTO i2 SELECT * FROM item;\n", "")?
+        ended(r, 1)
+        holds("SQLite", line(r, "SQLite"), "unknown double-quoted names are read as text")
+        holds("values in SQL", r.out, "\"SECRETSTATE\" in table item")
+    }
+}
+
+test "a foreign key that points at itself, in a circle, or with two columns" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE node(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id), name TEXT); ${upto(300)} INSERT INTO node SELECT i, nullif(i / 2, 0), 'SECRET' || (i % 290) FROM n;
+            CREATE TABLE x(id INTEGER PRIMARY KEY, y INTEGER REFERENCES y(id), name TEXT); CREATE TABLE y(id INTEGER PRIMARY KEY, x INTEGER REFERENCES x(id)); ${upto(300)} INSERT INTO y SELECT i, i FROM n; ${upto(300)} INSERT INTO x SELECT i, i, 'SECRET' || (i % 290) FROM n;
+            CREATE TABLE seat(hall INTEGER, nr INTEGER, PRIMARY KEY(hall, nr)); CREATE TABLE booking(id INTEGER PRIMARY KEY, hall INTEGER, nr INTEGER, name TEXT, FOREIGN KEY(hall, nr) REFERENCES seat(hall, nr)); ${upto(300)} INSERT INTO seat SELECT i % 3, i FROM n; ${upto(300)} INSERT INTO booking SELECT i, i % 3, i, 'SECRET' || (i % 290) FROM n;"
+        make("a.db", sql)?
+        // SQLite can't drop the two columns of a key, so each booking keeps its seat.
+        for t in [("node", "1/2/1"), ("x", "1/2/1"), ("booking", "2/4/1")] {
+            put("m.sql", "CREATE UNIQUE INDEX u ON ${t.0}(name);\n")?
+            let r = bugcut("a.db --migration m.sql")?
+            ended(r, 1)
+            want("size for ${t.0}", size(r), t.1)
+            want("the case for ${t.0}", shown("case.sql")?, "UNIQUE constraint failed: ${t.0}.name")
+        }
+    }
+}
+
+test "tables without a rowid, STRICT tables, generated columns, blobs, odd names and partial indexes" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE plain(code TEXT PRIMARY KEY, name TEXT) WITHOUT ROWID; ${upto(300)} INSERT INTO plain SELECT 'k' || i, 'SECRET' || (i % 290) FROM n;
+            CREATE TABLE exact(id INTEGER PRIMARY KEY, data BLOB, name TEXT) STRICT; ${upto(300)} INSERT INTO exact SELECT i, CAST('SECRET' || i AS BLOB), 'SECRET' || (i % 290) FROM n;
+            CREATE TABLE made(id INTEGER PRIMARY KEY, first TEXT, name TEXT AS (first || '!') STORED, len INTEGER AS (length(first))); ${upto(300)} INSERT INTO made(id, first) SELECT i, 'SECRET' || (i % 290) FROM n;
+            CREATE TABLE \"odd \"\"name\"\" [1]\"(id INTEGER PRIMARY KEY, name TEXT, \"a b\" TEXT); ${upto(300)} INSERT INTO \"odd \"\"name\"\" [1]\" SELECT i, 'SECRET' || (i % 290), 'SECRET' FROM n;"
+        make("a.db", sql)?
+        for t in ["plain", "exact", "made", "\"odd \"\"name\"\" [1]\""] {
+            put("m.sql", "CREATE UNIQUE INDEX u ON $t(name);\n")?
+            let r = bugcut("a.db --migration m.sql")?
+            if r.code != 1 { std.test.fail_msg("$t: exit code ${r.code}\n${r.out}${r.err}") }
+            want("size for $t", size(r), "1/2/1")
+            holds("the case for $t", shown("case.sql")?, "UNIQUE constraint failed")
+            lacks("the case for $t", read("case.sql")?, "SECRET")
+        }
+        put("m.sql", "CREATE UNIQUE INDEX u ON plain(name) WHERE code > 'k2';\n")?
+        ended(bugcut("a.db --migration m.sql")?, 1)
+    }
+}
+
+test "views and triggers go when the bug does not need them, and stay when it does" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE log(id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE VIEW v AS SELECT * FROM users; CREATE INDEX i ON users(name); ${upto(300)} INSERT INTO users SELECT i, iif(i = 77, NULL, 'SECRET' || i) FROM n; CREATE TRIGGER t AFTER UPDATE ON users BEGIN INSERT INTO log(name) VALUES(new.name); END;"
+        let r = migrate(sql, "UPDATE users SET name = trim(name);\n", "")?
+        ended(r, 1)
+        let text = read("case.sql")?
+        holds("the case", text, "CREATE TRIGGER t")
+        lacks("the case", text, "CREATE VIEW")
+        lacks("the case", text, "CREATE INDEX")
+        want("the case", shown("case.sql")?, "NOT NULL constraint failed: log.name")
+    }
+}
+
+test "a full-text table goes, stays empty, or ends without an answer" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET'); CREATE VIRTUAL TABLE doc USING fts5(body); INSERT INTO doc VALUES('SECRET words'),('more SECRET words'); CREATE VIRTUAL TABLE place USING rtree(id, x0, x1); INSERT INTO place VALUES(1, 0, 1);")?
+        put("m.sql", "CREATE UNIQUE INDEX u ON users(email);\n")?
+        let gone = bugcut("a.db --migration m.sql")?
+        ended(gone, 1)
+        want("size", size(gone), "1/2/1")
+        put("m.sql", "CREATE TABLE doc(id INTEGER);\n")?
+        let empty = bugcut("a.db --migration m.sql")?
+        ended(empty, 1)
+        want("size", size(empty), "1/0/1")
+        lacks("the case", read("case.sql")?, "SECRET")
+        put("m.sql", "CREATE TABLE copy(body TEXT CHECK (body NOT LIKE '%words'));\nINSERT INTO copy SELECT body FROM doc;\n")?
+        let rows = bugcut("a.db --migration m.sql")?
+        ended(rows, 3)
+        holds("report", rows.out, "needs the rows of a virtual table")
+    }
+}
+
+test "a schema that needs a function or a module of the app ends with 2 and its name" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET'); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) VALUES('table', 'emb', 'emb', 0, 'CREATE VIRTUAL TABLE emb USING vec0(v float[3])');")?
+        put("m.sql", "CREATE UNIQUE INDEX u ON users(email);\n")?
+        let r = bugcut("a.db --migration m.sql")?
+        ended(r, 2)
+        holds("stderr", r.err, "no such module: vec0")
+    }
+}
+
+test "DELETE with ORDER BY and LIMIT works as in the common builds" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY); ${upto(100)} INSERT INTO users SELECT i FROM n;", "DELETE FROM users ORDER BY id LIMIT 3;\n", "")?
+        ended(r, 1)
+        holds("problem", line(r, "Problem"), "deletes rows from users (100 before, 97 after)")
+        want("size", size(r), "1/1/1")
+    }
+}

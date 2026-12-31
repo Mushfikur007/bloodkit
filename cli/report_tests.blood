@@ -1,0 +1,9 @@
+namespace bugcut
+
+test "numbers, plurals and long statements" {
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(32500) == "32,500" && grouped(1234567) == "1,234,567"
+    assert counted(1, "table") == "1 table" && counted(12, "table") == "12 tables"
+    assert seconds(49) == "0.0 s" && seconds(840) == "0.8 s" && seconds(61250) == "61.2 s"
+    assert one_line("DROP  TABLE\n  users ;") == "DROP TABLE users"
+    assert one_line("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'").len() == 103
+}

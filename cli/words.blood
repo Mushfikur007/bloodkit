@@ -1,0 +1,230 @@
+/// Reads SQL as words: comments, quoted text, numbers, blobs. It knows no grammar.
+namespace bugcut
+
+pub enum Word { Comment, Quoted { text: str }, Value { text: str }, Other { text: str } }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The position after the quote that closes the one at `at`. A doubled quote stays inside.
+fn past_quote(b: [u8], at: u64, quote: u8) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == quote {
+            if i + 1 < b.len() && b[i + 1] == quote { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    b.len()
+}
+
+pub fn words(sql: str) -> Vec<Word> {
+    let b: [u8] = sql
+    let n = b.len()
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let next: u8 = if i + 1 < n { b[i + 1] } else { 0 }
+        let from = i
+        if c == '-' && next == '-' {
+            while i < n && b[i] != '\n' { i += 1 }
+            out.push(.Comment)
+        } else if c == '/' && next == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = std.num.min(n, i + 2)
+            out.push(.Comment)
+        } else if c == '\'' || ((c == 'x' || c == 'X') && next == '\'') {
+            i = past_quote(b, if c == '\'' { i } else { i + 1 }, '\'')
+            out.push(.Value { text: sql[from..i].clone() })
+        } else if c == '"' {
+            i = past_quote(b, i, '"')
+            out.push(.Quoted { text: sql[from..i].clone() })
+        } else if c == '`' || c == '[' {
+            i = past_quote(b, i, if c == '`' { '`' } else { ']' })
+            out.push(.Other { text: sql[from..i].clone() })
+        } else if is_digit(c) || (c == '.' && is_digit(next)) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '.' || ((b[i] == '-' || b[i] == '+') && (b[i - 1] == 'e' || b[i - 1] == 'E'))) { i += 1 }
+            out.push(.Value { text: sql[from..i].clone() })
+        } else if is_letter(c) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '$') { i += 1 }
+            out.push(.Other { text: sql[from..i].clone() })
+        } else {
+            i += 1
+            out.push(.Other { text: sql[from..i].clone() })
+        }
+    }
+    out
+}
+
+/// `sql` without its comments.
+pub fn bare(sql: str) -> str {
+    let out = ""
+    for w in words(sql) {
+        match w {
+            .Comment => out.push(" ")
+            .Quoted { text } | .Value { text } | .Other { text } => out.push(text)
+        }
+    }
+    out.trim().clone()
+}
+
+/// What stands between double quotes.
+fn unquoted(text: str) -> str { text[1..text.len() - 1].clone().replace("\"\"", "\"") }
+
+/// The words of a statement the way SQLite compares names: without quotes and in small letters.
+fn names(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words(sql) {
+        let t: str = match w {
+            .Comment => ""
+            .Quoted { text } => unquoted(text)
+            .Value { text } => if text.starts_with("'") { text[1..text.len() - 1].clone() } else { text.clone() }
+            .Other { text } => if text.starts_with("[") || text.starts_with("`") { text[1..text.len() - 1].clone() } else { text.trim().clone() }
+        }
+        if !t.is_empty() { out.push(t.lower()) }
+    }
+    out
+}
+
+/// One statement of the migration: its number in the file, and what it does as far as its words tell.
+/// Names are in small letters. "" means none.
+pub struct Step {
+    pub n: u64
+    pub sql: str
+    pub words: Vec<str>
+    /// The table that a CREATE TABLE makes.
+    pub makes: str
+    /// The table whose rows it changes: INSERT, UPDATE, DELETE, CREATE TABLE AS.
+    pub fills: str
+    /// The trigger, index or view that it makes or drops, like "trigger touched".
+    pub makes_piece: str
+    pub drops_piece: str
+    /// Both names of an ALTER TABLE ... RENAME TO.
+    pub renames: (str, str)
+    pub pragma: bool
+}
+
+pub fn step_of(n: u64, sql: str) -> Step {
+    let w = names(sql)
+    let makes = made_table(w)
+    let fills = if makes.is_empty() { changed_table(w) } else if w.contains("select") || w.contains("values") { makes.clone() } else { "" }
+    Step { n, sql: sql.clone(), makes, fills, makes_piece: piece(w, "create"), drops_piece: piece(w, "drop"), renames: renamed(w), pragma: w.len() > 0 && w[0] == "pragma", words: w }
+}
+
+fn one_of(list: str, word: str) -> bool { " $list ".contains(" $word ") }
+
+/// The position of a name after an optional IF [NOT] EXISTS and schema.
+fn name_at(w: Vec<str>, from: u64) -> str {
+    let i = from
+    if i < w.len() && w[i] == "if" { i += if i + 1 < w.len() && w[i + 1] == "not" { 3 } else { 2 } }
+    if i + 2 < w.len() && w[i + 1] == "." { i += 2 }
+    if i < w.len() { w[i].clone() } else { "" }
+}
+
+fn made_table(w: Vec<str>) -> str {
+    if w.len() < 3 || w[0] != "create" { return "" }
+    let i: u64 = if one_of("temp temporary", w[1]) { 2 } else { 1 }
+    if w[i] == "table" { name_at(w, i + 1) } else { "" }
+}
+
+fn piece(w: Vec<str>, verb: str) -> str {
+    if w.len() < 3 || w[0] != verb { return "" }
+    let i: u64 = 1
+    while i + 1 < w.len() && one_of("temp temporary unique", w[i]) { i += 1 }
+    if one_of("trigger index view", w[i]) { "${w[i]} ${name_at(w, i + 1)}" } else { "" }
+}
+
+fn changed_table(w: Vec<str>) -> str {
+    let verbs = "insert replace update delete"
+    if w.len() == 0 || !(w[0] == "with" || one_of(verbs, w[0])) { return "" }
+    let depth: i64 = 0
+    let verb = false
+    for i in 0..w.len() {
+        if w[i] == "(" { depth += 1; continue }
+        if w[i] == ")" { depth -= 1; continue }
+        if depth > 0 { continue }
+        if !verb { verb = one_of(verbs, w[i]); continue }
+        if one_of("or into from rollback abort replace fail ignore", w[i]) { continue }
+        return name_at(w, i)
+    }
+    ""
+}
+
+fn renamed(w: Vec<str>) -> (str, str) {
+    if w.len() < 6 || w[0] != "alter" { return ("", "") }
+    for i in 2..w.len() - 2 { if w[i] == "rename" && w[i + 1] == "to" { return (w[i - 1].clone(), w[i + 2].clone()) } }
+    ("", "")
+}
+
+/// Every name that these tables go by during the migration: a rebuilt table is still that table.
+pub fn all_names(tables: Vec<str>, steps: Vec<Step>) -> Vec<str> {
+    let out = tables.clone()
+    let grew = true
+    while grew {
+        grew = false
+        for s in steps {
+            let (a, b) = s.renames.clone()
+            if a.is_empty() || out.contains(a) == out.contains(b) { continue }
+            if out.contains(a) { out.push(b) } else { out.push(a) }
+            grew = true
+        }
+    }
+    out
+}
+
+/// Every double-quoted word, the way SQLite compares names.
+pub fn quoted_words(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words(sql) { if w is .Quoted { text } { out.push(unquoted(text).lower()) } }
+    out
+}
+
+/// Every value written in `sql` itself. Text in double quotes counts unless it names something in `known`,
+/// because many SQLite builds read it as a value.
+pub fn values_in(sql: str, known: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let after_default = false
+    let after_constraint = false   // the word after CONSTRAINT is a name, even in double quotes
+    for w in words(sql) {
+        let found: str = match w {
+            // Nothing hides in '' or in a single digit, and nearly every schema has a DEFAULT 0.
+            .Value { text } => if text == "''" || text.len() == 1 { "" } else { text.clone() }
+            // SQLite reads every word after DEFAULT as text, also a bare one or one in brackets.
+            .Other { text } => if after_default && is_text(text) { text.clone() } else { "" }
+            .Quoted { text } => if after_constraint || known.contains(unquoted(text).lower()) { "" } else { text.clone() }
+            .Comment => ""
+        }
+        if !found.is_empty() && !out.contains(found) { out.push(found) }
+        match w {
+            .Comment => {}
+            .Other { text } => if !text.trim().is_empty() { after_constraint = text.upper() == "CONSTRAINT"; after_default = text.upper() == "DEFAULT" }
+            .Quoted { .. } | .Value { .. } => { after_constraint = false; after_default = false }
+        }
+    }
+    out
+}
+
+fn is_text(word: str) -> bool {
+    word.starts_with("[") || word.starts_with("`") || (is_letter(word.byte(0)) && !one_of("NULL TRUE FALSE CURRENT_TIMESTAMP CURRENT_DATE CURRENT_TIME", word.upper()))
+}
+
+/// The "up" part of a migration file, and the marker that says it runs without a transaction.
+pub fn marks(given: str) -> (str, Option<str>) {
+    // SQLite skips a byte order mark, and so has everything that looks at how a statement starts.
+    let file = given.replace("\u{FEFF}", "")
+    let up = ""
+    let mark: Option<str> = if file.starts_with("-- no-transaction") { .Some("-- no-transaction") } else { .None }
+    for line in file.split("\n") {
+        if line.starts_with("--") {
+            let l = line.lower().replace("--", "").trim().clone()
+            if l == "+goose down" || l.starts_with("migrate:down") { break }
+            if (l.starts_with("+goose") && l.replace("+goose", "").trim() == "no transaction") || (l.starts_with("migrate:up") && l.contains("transaction:false")) || l == "atlas:txmode none" { mark = .Some(line.trim().clone()) }
+        }
+        up.push(line)
+        up.push("\n")
+    }
+    (up, mark)
+}

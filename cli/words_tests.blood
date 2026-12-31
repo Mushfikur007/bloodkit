@@ -1,0 +1,37 @@
+namespace bugcut
+
+fn step(sql: str) -> Step { step_of(1, sql) }
+
+test "a statement knows what it makes, fills, drops and renames" {
+    assert step("CREATE TABLE IF NOT EXISTS main.\"New Users\"(id)").makes == "new users"
+    assert step("CREATE TEMP TABLE t AS SELECT 1").fills == "t"
+    assert step("CREATE TABLE t(a)").fills == ""
+    assert step("WITH x AS (SELECT 1) INSERT OR IGNORE INTO [Users] SELECT * FROM x").fills == "users"
+    assert step("DELETE FROM main.orders WHERE id IN (SELECT id FROM users)").fills == "orders"
+    assert step("UPDATE OR REPLACE `users` SET a = 1").fills == "users"
+    assert step("CREATE UNIQUE INDEX IF NOT EXISTS a.by_x ON t(x)").makes_piece == "index by_x"
+    assert step("DROP TRIGGER IF EXISTS Touched").drops_piece == "trigger touched"
+    assert step("ALTER TABLE users_new RENAME TO Users").renames == ("users_new", "users")
+    assert step("ALTER TABLE users RENAME COLUMN a TO b").renames == ("", "")
+    assert step(" pragma foreign_keys = off").pragma
+}
+
+test "comments go, and everything else stays as it is" {
+    assert bare("-- one\nSELECT /* two */ '--no', \"/*no*/\" -- three") == "SELECT   '--no', \"/*no*/\""
+}
+
+test "values in SQL: strings, numbers, blobs and every word after DEFAULT" {
+    let names: Vec<str> = ["t", "kind"]
+    assert values_in("CREATE TABLE t(a TEXT DEFAULT SECRET, b DEFAULT [B c], c DEFAULT -5550001, d DEFAULT X'5E', e DEFAULT 0, f DEFAULT '', g DEFAULT TRUE, h DEFAULT CURRENT_TIMESTAMP)", names) == ["SECRET", "[B c]", "5550001", "X'5E'"]
+    assert values_in("CHECK (kind <> \"odd\" AND \"kind\" <> 'x' AND n < 1.5e3)", names) == ["\"odd\"", "'x'", "1.5e3"]
+    assert values_in("CONSTRAINT \"rule\" CHECK (a)", names).len() == 0
+}
+
+test "markers of migration tools" {
+    assert marks("-- +goose Up\n-- +goose NO TRANSACTION\nA;\n-- +goose Down\nB;").1 == .Some("-- +goose NO TRANSACTION")
+    assert marks("-- +goose Up\nA;\n-- +goose Down\nB;") == ("-- +goose Up\nA;\n", .None)
+    assert marks("-- migrate:up transaction:false\nA;\n-- migrate:down\nB;").1 == .Some("-- migrate:up transaction:false")
+    assert marks("A;\n-- no-transaction\n").1 == .None
+    assert marks("\u{FEFF}-- no-transaction\nA;").1 == .Some("-- no-transaction")
+    assert marks("-- atlas:txmode none\n\nA;").1 == .Some("-- atlas:txmode none")
+}

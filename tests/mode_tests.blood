@@ -1,0 +1,75 @@
+/// One transaction by default; a tool's marker in the file, or an option, says otherwise.
+namespace bugcut_tests
+
+/// Rebuilds users with foreign keys off, which works only outside a transaction. What follows "down" would delete everything.
+fn rebuild(marker: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    "$marker\n${fixture("rebuild_users.sql")?}\n-- +goose Down\nDROP TABLE users;\n-- migrate:down\nDELETE FROM orders;\n"
+}
+
+test "each marker keeps the orders, and the report names it" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        for m in [("-- +goose Up\n-- +goose NO TRANSACTION", "-- +goose NO TRANSACTION"), ("-- +goose no transaction\n-- +goose up", "-- +goose no transaction"), ("-- migrate:up transaction:false", "-- migrate:up transaction:false"), ("-- no-transaction", "-- no-transaction"), ("-- atlas:txmode none\n", "-- atlas:txmode none")] {
+            put("m.sql", rebuild(m.0)?)?
+            let r = bugcut("shop.db --migration m.sql")?
+            ended(r, 0)
+            want("mode for ${m.1}", line(r, "Mode"), "no transaction (${m.1}), foreign keys on")
+        }
+    }
+}
+
+test "without a marker the file runs in one transaction, and its PRAGMA does nothing" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("m.sql", rebuild("-- +goose Up")?)?
+        let r = bugcut("shop.db --migration m.sql")?
+        ended(r, 1)
+        holds("report", r.out, "Mode:              one transaction (the default), foreign keys on\n                   PRAGMA foreign_keys=OFF in the file has no effect there\n")
+        let o = bugcut("shop.db --migration m.sql --no-transaction")?
+        ended(o, 0)
+        want("mode", line(o, "Mode"), "no transaction (--no-transaction), foreign keys on")
+    }
+}
+
+test "a byte order mark in front of the first statement changes nothing" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("m.sql", "\u{FEFF}${fixture("rebuild_users.sql")?}")?
+        let r = bugcut("shop.db --migration m.sql --no-transaction")?
+        ended(r, 0)
+        holds("report", r.out, "No damage found")
+    }
+}
+
+test "a file marked as running without a transaction may hold VACUUM and its own BEGIN" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');", "-- +goose NO TRANSACTION\nVACUUM;\nBEGIN;\nCREATE INDEX i ON users(email);\nCOMMIT;\n", "")?
+        ended(r, 0)
+        put("m.sql", "-- +goose NO TRANSACTION\nVACUUM;\nBEGIN;\nCREATE UNIQUE INDEX u ON users(email);\nCOMMIT;\n")?
+        let f = bugcut("a.db --migration m.sql")?
+        ended(f, 1)
+        want("the case", shown("case.sql")?, "UNIQUE constraint failed: users.email")
+    }
+}
+
+test "what later statements depend on stays in the case" {
+    provide { std.sys.Host } {
+        // Foreign keys are off for the first rebuild and on for the second, so only the second deletes the orders.
+        let sql = "CREATE TABLE teams(id INTEGER PRIMARY KEY); CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE); ${upto(100)} INSERT INTO users SELECT i, 'SECRET' || i FROM n; INSERT INTO teams VALUES(1),(2),(3); ${upto(500)} INSERT INTO orders SELECT i, 1 + i % 100, 1 + i % 3 FROM n;"
+        let r = migrate(sql, "PRAGMA foreign_keys=OFF;\nCREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT * FROM users;\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\nPRAGMA foreign_keys=ON;\nDROP TABLE teams;\n", "--no-transaction")?
+        ended(r, 1)
+        want("where", line(r, "Where"), "statement 7, DROP TABLE teams")
+        want("the case", shown("case.sql")?, "0 of 1 orders left")
+    }
+}
+
+test "a trigger that the migration drops first gets no blame" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE teams(id INTEGER PRIMARY KEY); CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE); ${upto(100)} INSERT INTO users SELECT i, ' SECRET' || i FROM n; INSERT INTO teams VALUES(1),(2),(3); ${upto(500)} INSERT INTO orders SELECT i, 1 + i % 100, 1 + i % 3 FROM n; CREATE TRIGGER touched AFTER UPDATE ON users BEGIN DELETE FROM orders WHERE user_id = new.id; END;"
+        let r = migrate(sql, "DROP TRIGGER touched;\nUPDATE users SET name = trim(name);\nDROP TABLE teams;\n", "")?
+        ended(r, 1)
+        want("where", line(r, "Where"), "statement 3, DROP TABLE teams")
+        want("size", size(r), "2/2/1")
+        lacks("the case", read("case.sql")?, "TRIGGER")
+    }
+}

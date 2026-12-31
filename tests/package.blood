@@ -1,0 +1,4 @@
+Package {
+    name: "bugcut_tests"
+    caps: [.Fs, .Env, .Stdio, .Process]
+}

@@ -1,0 +1,162 @@
+/// What a migration does to a database: it fails, or a table loses rows.
+namespace bugcut
+
+/// How the migration runs, and why.
+pub struct Mode {
+    /// The whole file in one transaction.
+    pub one: bool
+    pub foreign_keys: bool
+    /// Double quotes may hold names only. Off when the schema or the migration keeps text in them.
+    pub names_only: bool
+    pub why: str
+    /// A PRAGMA foreign_keys of the file, which does nothing inside a transaction, or "".
+    pub idle: str
+}
+
+pub struct Table { pub name: str, pub sql: str, pub is_virtual: bool }
+pub struct Count { pub table: str, pub rows: u64 }
+
+/// A table with fewer rows than before. `at` is the statement after which it never recovered.
+pub struct Loss { pub table: str, pub before: u64, pub after: u64, pub at: u64 }
+
+pub struct Outcome {
+    /// The message when the migration fails, or "".
+    pub error: str
+    /// The statement that failed; 0 is the COMMIT at the end.
+    pub at: u64
+    /// The one to chase comes first.
+    pub losses: Vec<Loss>
+    pub gone: Vec<str>
+    pub seen: Seen
+}
+
+/// What was there while a migration ran.
+pub struct Seen {
+    /// Every table and column name in small letters.
+    pub names: Vec<str>
+    /// Every column as "table<tab>column".
+    pub columns: Vec<str>
+    pub sqls: Vec<str>
+    /// The statements that changed rows or a setting.
+    pub acted: Vec<u64>
+}
+
+pub fn nothing_seen() -> Seen { Seen { names: [], columns: [], sqls: [], acted: [] } }
+
+pub fn ident(name: str) -> str { let n = name.replace("\"", "\"\""); "\"$n\"" }
+pub fn text(s: str) -> str { let n = s.replace("'", "''"); "'$n'" }
+
+/// The one number that a query gives, or none.
+pub fn number(db: sqlite.Db, sql: str) -> Option<u64> needs { sqlite.Lib } {
+    let rows = sqlite.query(db, sql) catch { sqlite.Error { .. } => return .None }
+    if rows.len() == 0 { return .None }
+    .Some(std.num.parse_u64(rows[0][0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+/// The tables in the order they were made. The tables behind a virtual table aren't listed.
+pub fn tables(db: sqlite.Db) -> Vec<Table> needs { sqlite.Lib } fails { sqlite.Error } {
+    let rows = sqlite.query(db, "SELECT s.name, s.sql, l.type FROM sqlite_schema s JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name WHERE s.type='table' AND l.type IN ('table','virtual') AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY s.rowid")?
+    rows.map { r => Table { name: r[0].clone(), sql: r[1].clone(), is_virtual: r[2] == "virtual" } }
+}
+
+pub fn count(db: sqlite.Db, table: str) -> u64 needs { sqlite.Lib } { number(db, "SELECT count(*) FROM ${ident(table)}") ?? 0 }
+
+/// The columns that an INSERT can fill: generated ones are left out.
+pub fn columns(db: sqlite.Db, table: str) -> Vec<str> needs { sqlite.Lib } {
+    (sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)})") catch { sqlite.Error { .. } => return [] }).map { r => r[0].clone() }
+}
+
+fn counts(db: sqlite.Db) -> Vec<Count> needs { sqlite.Lib } fails { sqlite.Error } { tables(db)?.map { t => Count { table: t.name.clone(), rows: count(db, t.name) } } }
+
+/// SQLite's names ignore letter case.
+fn alike(a: str, b: str) -> bool { a.lower() == b.lower() }
+
+fn look_around(db: sqlite.Db, mut seen: Seen) needs { sqlite.Lib } {
+    for r in sqlite.query(db, "SELECT lower(name), '' FROM sqlite_schema UNION SELECT lower(c.name), lower(s.name)||char(9)||lower(c.name) FROM sqlite_schema s, pragma_table_xinfo(s.name) c WHERE s.type IN ('table','view')") catch { sqlite.Error { .. } => [] } {
+        if !seen.names.contains(r[0]) { seen.names.push(r[0].clone()) }
+        if !r[1].is_empty() && !seen.columns.contains(r[1]) { seen.columns.push(r[1].clone()) }
+    }
+}
+
+/// Where double-quoted text is allowed, a table that lost a column named in double quotes would quietly give the
+/// word itself. `full` is what the uncut run saw.
+pub fn turned_to_text(full: Seen, got: Seen, steps: Vec<Step>) -> bool {
+    let quoted: Vec<str> = []
+    for s in got.sqls { quoted.append_move(quoted_words(s)) }
+    for s in steps { quoted.append_move(quoted_words(s.sql)) }
+    full.columns.any { c => let at = c.split("\t"); quoted.contains(at[1]) && got.names.contains(at[0]) && !got.columns.contains(c) }
+}
+
+/// The settings that change what later statements do.
+fn settings(db: sqlite.Db) -> str needs { sqlite.Lib } {
+    let out = ""
+    for name in ["foreign_keys", "defer_foreign_keys", "legacy_alter_table", "recursive_triggers", "ignore_check_constraints", "writable_schema", "trusted_schema", "reverse_unordered_selects", "query_only"] { out.push("${number(db, "PRAGMA $name") ?? 9} ") }
+    out
+}
+
+/// Runs the migration the way its tool would. `each` hears of every statement that worked.
+/// Answers the message and the number of the statement that failed.
+fn migrate(db: sqlite.Db, steps: Vec<Step>, mode: Mode, mut seen: Seen, each: (Step) -> ()) -> Option<(str, u64)> needs { sqlite.Lib } fails { sqlite.Error } {
+    look_around(db, mut seen)
+    seen.sqls = sqlite.query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")?.map { r => r[0].clone() }
+    sqlite.let_attach(db, false)
+    if mode.names_only { sqlite.names_only(db) }
+    let _ = sqlite.query(db, "PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=${if mode.foreign_keys { "ON" } else { "OFF" }}")?
+    if mode.one { let _ = sqlite.query(db, "BEGIN")? }
+    for s in steps {
+        // VACUUM opens a second file of its own, so ATTACH is allowed for exactly that long.
+        let vacuum = s.words.len() > 0 && s.words[0] == "vacuum"
+        if vacuum { sqlite.let_attach(db, true) }
+        let was = if s.pragma { settings(db) } else { "" }
+        let why: str = try { let _ = sqlite.query(db, s.sql)?; "" } catch { sqlite.Error { message, .. } => message }
+        if vacuum { sqlite.let_attach(db, false) }
+        if !why.is_empty() { return .Some((why, s.n)) }
+        // CREATE TABLE AS doesn't count its rows. SQLite can't say what case_sensitive_like is set to, so that one always counts.
+        let acted = if s.pragma { settings(db) != was || s.words.contains("case_sensitive_like") } else { !s.fills.is_empty() && (!s.makes.is_empty() || (number(db, "SELECT changes()") ?? 0) > 0) }
+        if acted { seen.acted.push(s.n) }
+        look_around(db, mut seen)
+        each(s)
+    }
+    if !mode.one { return .None }
+    try { let _ = sqlite.query(db, "COMMIT")?; .None } catch { sqlite.Error { message, .. } => .Some((message, 0)) }
+}
+
+/// What to count after every statement: that finds the one to blame, and costs one count each.
+pub enum Follow { Nothing, Everything, Only { table: str } }
+
+/// Runs the migration on `db` and compares the tables before and after.
+pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> Outcome needs { sqlite.Lib } fails { sqlite.Error } {
+    let before = counts(db)?
+    let blame: Vec<u64> = before.map { _ => 0u64 }
+    let seen = nothing_seen()
+    let bad = migrate(db, steps, mode, mut seen) { s =>
+        for i in 0..before.len() {
+            let wanted = match follow { .Nothing => false, .Everything => true, .Only { table } => table == before[i].table }
+            if !wanted { continue }
+            if count(db, before[i].table) >= before[i].rows { blame[i] = 0 } else if blame[i] == 0 { blame[i] = s.n }
+        }
+    }?
+    if bad is .Some(b) { return Outcome { error: b.0.clone(), at: b.1, losses: [], gone: [], seen } }
+    let after = counts(db)?
+    let losses: Vec<Loss> = []
+    let gone: Vec<str> = []
+    for i in 0..before.len() {
+        let b = before[i]
+        match (after.find_index { a => alike(a.table, b.table) }) {
+            .Some(k) => if after[k].rows < b.rows { losses.push(Loss { table: b.table.clone(), before: b.rows, after: after[k].rows, at: blame[i] }) }
+            .None => gone.push(b.table.clone())
+        }
+    }
+    // The one to chase comes first: the earliest statement that did damage.
+    for i in 1..losses.len() { if losses[i].at < losses[0].at { let first = losses[i].clone(); losses[i] = losses[0].clone(); losses[0] = first } }
+    Outcome { error: "", at: 0, losses, gone, seen }
+}
+
+/// The same problem: the same statement fails the same way or empties the same table, and every other table that is
+/// left ends the way it did in the full run.
+pub fn same(want: Outcome, got: Outcome) -> bool {
+    if !want.error.is_empty() || !got.error.is_empty() { return want.error == got.error && want.at == got.at }
+    got.losses.any { l => l.table == want.losses[0].table && l.at == want.losses[0].at }
+        && got.losses.all { l => want.losses.any { w => w.table == l.table } }
+        && got.gone.all { g => want.gone.contains(g) }
+}

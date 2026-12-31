@@ -1,0 +1,370 @@
+/// The cutting loop. SQLite makes the cuts inside a copy, so only positions are held here, never rows.
+namespace bugcut
+
+/// How a try shows the problem.
+pub enum Probe {
+    /// By what the migration does to the database.
+    Damage { want: Outcome, mode: Mode }
+}
+
+/// A view, trigger or index: how DROP names it ("INDEX \"by_x\""), how `Step` names it ("index by_x"), and its table.
+pub struct Piece { pub drop: str, pub name: str, pub table: str, pub sql: str }
+
+pub fn pieces(db: sqlite.Db) -> Vec<Piece> needs { sqlite.Lib } fails { sqlite.Error } {
+    let rows = sqlite.query(db, "SELECT type, name, lower(tbl_name), sql FROM sqlite_schema WHERE type IN ('view','trigger','index') AND sql IS NOT NULL ORDER BY type")?
+    rows.map { r => Piece { drop: "${r[0]} ${ident(r[1])}", name: "${r[0]} ${r[1].lower()}", table: r[2].clone(), sql: r[3].clone() } }
+}
+
+/// A foreign key: the parent table, its own columns and the parent's as an SQL list, and "this parent row is that one".
+pub struct Key { pub parent: str, pub own: str, pub theirs: str, pub equal: str }
+
+pub fn keys(db: sqlite.Db, table: str) -> Vec<Key> needs { sqlite.Lib } fails { sqlite.Error } {
+    let out: Vec<Key> = []
+    let last = ""
+    for r in sqlite.query(db, "SELECT id, \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(l.\"table\") WHERE pk=l.seq+1)) FROM pragma_foreign_key_list(${text(table)}) l ORDER BY id, seq")? {
+        let own = ident(r[2])
+        let theirs = ident(r[3])
+        let equal = "q.$theirs IS p.$theirs"
+        if r[0] == last {
+            let i = out.len() - 1
+            out[i].own.push(", $own")
+            out[i].theirs.push(", $theirs")
+            out[i].equal.push(" AND $equal")
+        } else { out.push(Key { parent: r[1].clone(), own, theirs, equal }) }
+        last = r[0].clone()
+    }
+    out
+}
+
+fn has_table(db: sqlite.Db, name: str) -> bool needs { sqlite.Lib } { (number(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND lower(name)=lower(${text(name)})") ?? 0) > 0 }
+
+/// What tells the rows of `table` apart: the row number, or the primary key where there is none.
+fn row_key(db: sqlite.Db, table: str) -> str needs { sqlite.Lib } {
+    if (number(db, "SELECT wr FROM pragma_table_list(${text(table)}) WHERE schema='main'") ?? 0) == 0 { return "rowid" }
+    let rows = sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)}) WHERE pk>0 ORDER BY pk") catch { sqlite.Error { .. } => return "rowid" }
+    std.text.join(rows.map { r => ident(r[0]) }, ", ")
+}
+
+/// "a IS NOT NULL AND b IS NOT NULL" for the columns of a key: with a NULL in it a key points nowhere.
+fn filled(columns: str) -> str { "${columns.replace("\", \"", "\" IS NOT NULL AND \"")} IS NOT NULL" }
+
+/// One broken link of `pragma_foreign_key_check(t) c`, told apart by the parent and by its own columns: two keys can
+/// point at the same table.
+fn link_name(table: str) -> str { "c.parent||'('||(SELECT group_concat(\"from\") FROM pragma_foreign_key_list(${text(table)}) WHERE id=c.fkid)||')'" }
+
+/// Remembers the links that are broken already. They aren't ours to clean up, and a cut may break no other.
+fn note_broken_links(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
+    let _ = sqlite.query(db, "DROP TABLE IF EXISTS temp.broken; CREATE TEMP TABLE broken(t, r, link); CREATE INDEX temp.broken_row ON broken(t, r)")?
+    for t in tables(db)? {
+        // Asked table by table: one key that points at a column without a unique index makes the check fail for the whole database.
+        let _ = sqlite.query(db, "INSERT INTO temp.broken SELECT c.\"table\", c.rowid, ${link_name(t.name)} FROM pragma_foreign_key_check(${text(t.name)}) c") catch { sqlite.Error { .. } => [] }
+        let key = row_key(db, t.name)
+        if key == "rowid" { continue }
+        // Without a row number the rows are remembered by their primary key.
+        let own = "temp.${ident("broken ${t.name}")}"
+        let _ = sqlite.query(db, "DROP TABLE IF EXISTS $own; CREATE TABLE $own AS SELECT $key FROM ${ident(t.name)} WHERE 0")?
+        for k in keys(db, t.name)? {
+            let lost = if has_table(db, k.parent) { " AND (${k.own}) NOT IN (SELECT ${k.theirs} FROM ${ident(k.parent)})" } else { "" }
+            let _ = sqlite.query(db, "INSERT INTO $own SELECT $key FROM ${ident(t.name)} WHERE ${filled(k.own)}$lost") catch { sqlite.Error { .. } => [] }
+        }
+    }
+}
+
+fn breaks_a_link(db: sqlite.Db) -> bool needs { sqlite.Lib } fails { sqlite.Error } {
+    for t in tables(db)? {
+        let name = text(t.name)
+        let fresh = number(db, "SELECT count(*) FROM (SELECT 1 FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM temp.broken b WHERE b.t=$name AND b.r=c.rowid AND b.link=${link_name(t.name)}) LIMIT 1)") ?? 0
+        let more = number(db, "SELECT (SELECT count(*) FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NULL) > (SELECT count(*) FROM temp.broken b WHERE b.t=$name AND b.r IS NULL)") ?? 0
+        if fresh + more > 0 { return true }
+    }
+    false
+}
+
+/// Rows whose parent is missing, counted up to `most`: listing them all can take a lot of memory.
+pub fn broken_links(db: sqlite.Db, most: u64) -> u64 needs { sqlite.Lib } fails { sqlite.Error } {
+    let n: u64 = 0
+    for t in tables(db)? {
+        n += number(db, "SELECT count(*) FROM (SELECT 1 FROM pragma_foreign_key_check(${text(t.name)}) LIMIT ${most - n})") ?? 0
+        if n >= most { break }
+    }
+    n
+}
+
+/// Makes one cut with foreign keys and triggers off, so it removes exactly what it says.
+fn make_cut(db: sqlite.Db, change: str) needs { sqlite.Lib } fails { sqlite.Error } {
+    sqlite.triggers(db, false)
+    let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF")?
+    note_broken_links(db)?
+    let _ = sqlite.query(db, "BEGIN; $change")?
+    if change.starts_with("DELETE") { take_children(db)? }
+    let _ = sqlite.query(db, "COMMIT")?
+    sqlite.triggers(db, true)
+}
+
+/// Rows that pointed at what a cut removed leave with it, so a parent and its children go together.
+fn take_children(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
+    let all = tables(db)?
+    let grew = true
+    while grew {
+        grew = false
+        for t in all {
+            let key = row_key(db, t.name)
+            let old = if key == "rowid" { "rowid NOT IN (SELECT r FROM temp.broken WHERE t=${text(t.name)})" } else { "($key) NOT IN (SELECT $key FROM temp.${ident("broken ${t.name}")})" }
+            for k in keys(db, t.name)? {
+                if !has_table(db, k.parent) { continue }
+                let gone = sqlite.query(db, "DELETE FROM ${ident(t.name)} WHERE ${filled(k.own)} AND (${k.own}) NOT IN (SELECT ${k.theirs} FROM ${ident(k.parent)}) AND $old; SELECT changes()")?
+                if gone[0][0] != "0" { grew = true }
+            }
+        }
+    }
+}
+
+/// A copy of our own file `base`, with nothing in flight.
+pub fn clone_of(base: sqlite.Db, work: str) -> sqlite.Db needs { Machine } fails { sqlite.Error, std.sys.IoError } {
+    let from = sqlite.query(base, "SELECT file FROM pragma_database_list WHERE name='main'")?[0][0].clone()
+    clear(work)
+    let _ = std.sys.Fs.copy_file(from, work)?
+    sqlite.open(work)?
+}
+
+/// Puts a copy of `base` with the cut at `run.room/work.db`. False when the cut can't be made or breaks a link.
+fn placed(base: sqlite.Db, change: str, mut run: Run) -> bool needs { Machine } {
+    let db = clone_of(base, "${run.room}/work.db") catch { sqlite.Error { .. } | std.sys.IoError { .. } => return false }
+    if change.is_empty() { sqlite.close(db); return true }
+    busy(run, db, run.limit)
+    let fits = try { make_cut(db, change)?; !breaks_a_link(db)? } catch { sqlite.Error { .. } => false }
+    if idle(run) { run.late += 1; fits = false }
+    sqlite.close(db)
+    fits
+}
+
+/// Does the problem show in the file at `run.room/work.db`? Uses the file up.
+pub fn shows(steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    match probe {
+        .Damage { want, mode } => {
+            let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { .. } => return false }
+            let follow: Follow = if want.losses.len() == 0 { .Nothing } else { .Only { table: want.losses[0].table.clone() } }
+            busy(run, db, run.limit)
+            let bad = try {
+                let got = rehearse(db, steps, mode, follow)?
+                same(want, got) && (mode.names_only || !turned_to_text(want.seen, got.seen, steps))
+            } catch { sqlite.Error { .. } => false }
+            if idle(run) { run.late += 1; bad = false }
+            sqlite.close(db)
+            bad
+        }
+    }
+}
+
+/// One try: copy `base`, make the cut in the copy, look again.
+pub fn holds(base: sqlite.Db, change: str, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    if stopped(run) { return false }
+    run.tries += 1
+    placed(base, change, mut run) && shows(steps, probe, mut run) && !stopped(run)
+}
+
+/// Keeps the cut in `base` when the problem survived it.
+fn try_cut(base: sqlite.Db, change: str, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    if change.is_empty() || !holds(base, change, steps, probe, mut run) { return false }
+    busy(run, base, 0)
+    let done = try {
+        make_cut(base, change)?
+        // Compact only once most of the file is empty: by then there is little left to move.
+        if (number(base, "SELECT freelist_count * 2 > page_count FROM pragma_freelist_count, pragma_page_count") ?? 0) == 1 { let _ = sqlite.query(base, "VACUUM")? }
+        true
+    } catch { sqlite.Error { .. } => false }
+    let _ = idle(run)
+    done
+}
+
+/// SQLite takes this only before the first table is made. Empty for UTF-8, which nearly every database has.
+fn encoding(db: sqlite.Db) -> str needs { sqlite.Lib } fails { sqlite.Error } {
+    let e = sqlite.query(db, "PRAGMA encoding")?[0][0].clone()
+    if e == "UTF-8" { "" } else { "PRAGMA encoding='$e';\n" }
+}
+
+/// What a database keeps outside its tables: the encoding, and two numbers where many apps look up which migrations to run.
+pub fn stamps(db: sqlite.Db) -> str needs { sqlite.Lib } fails { sqlite.Error } {
+    let out = encoding(db)?
+    for name in ["user_version", "application_id"] { let n = sqlite.query(db, "PRAGMA $name")?[0][0].clone(); if n != "0" { out.push("PRAGMA $name=$n;\n") } }
+    out
+}
+
+/// A new file with the same schema that holds only the first `k` rows of every table and their parents.
+pub fn sample(base: sqlite.Db, path: str, k: u64) -> sqlite.Db needs { sqlite.Lib } fails { sqlite.Error } {
+    let all = tables(base)?
+    let small = sqlite.open(path)?
+    let _ = sqlite.query(small, encoding(base)?)?
+    for t in all { let _ = sqlite.query(small, t.sql)? }
+    let _ = sqlite.query(base, "ATTACH ${text(path)} AS small; PRAGMA small.synchronous=OFF")?
+    // OR IGNORE: a row that breaks a rule of its own table is in the original, but SQLite won't insert it again.
+    for t in all {
+        if t.is_virtual { continue }
+        let cols = std.text.join(columns(base, t.name).map { c => ident(c) }, ", ")
+        let _ = sqlite.query(base, "INSERT OR IGNORE INTO small.${ident(t.name)}($cols) SELECT $cols FROM main.${ident(t.name)} ORDER BY ${row_key(base, t.name)} LIMIT $k")?
+    }
+    // First the parents of what is there, until nobody misses one. Then rows whose parent could not come go as well:
+    // their link is whole in the original and would be broken here.
+    for removing in [false, true] {
+        let grew = true
+        while grew {
+            grew = false
+            for t in all {
+                for key in keys(base, t.name)? {
+                    if !has_table(base, key.parent) { continue }
+                    let (child, parent) = (ident(t.name), ident(key.parent))
+                    let cols = std.text.join(columns(base, key.parent).map { c => ident(c) }, ", ")
+                    let change = if removing {
+                        "DELETE FROM small.$child WHERE (${key.own}) IN (SELECT ${key.theirs} FROM main.$parent) AND (${key.own}) NOT IN (SELECT ${key.theirs} FROM small.$parent)"
+                    } else {
+                        "INSERT OR IGNORE INTO small.$parent($cols) SELECT $cols FROM main.$parent p WHERE (${key.theirs}) IN (SELECT ${key.own} FROM small.$child) AND NOT EXISTS (SELECT 1 FROM small.$parent q WHERE ${key.equal})"
+                    }
+                    if sqlite.query(base, "$change; SELECT changes()")?[0][0] != "0" { grew = true }
+                }
+            }
+        }
+    }
+    let _ = sqlite.query(base, "DETACH small")?
+    for p in pieces(base)? { let _ = sqlite.query(small, p.sql)? }
+    let _ = sqlite.query(small, stamps(base)?)?
+    small
+}
+
+/// Makes every virtual table again without its rows. They can't be cut, so none may reach a case.
+pub fn empty_virtual(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
+    for t in tables(db)? { if t.is_virtual { let _ = sqlite.query(db, "DROP TABLE ${ident(t.name)}; ${t.sql}")? } }
+}
+
+/// Calls `remove(from, to)` for halves, then quarters, down to single positions, until none of them goes.
+pub fn cut_runs(total: u64, remove: (u64, u64) -> bool) {
+    let n = total
+    let parts: u64 = 2
+    while n > 0 {
+        let size: u64 = std.num.max(1, n / parts)
+        let i: u64 = 0
+        let hit = false
+        while i < n {
+            let end = std.num.min(i + size, n)
+            if remove(i, end) { n -= end - i; hit = true } else { i += size }
+        }
+        if !hit {
+            if size == 1 { break }
+            parts = std.num.min(n, parts * 2)
+        }
+    }
+}
+
+fn without<T: std.Clone>(xs: Vec<T>, from: u64, to: u64) -> Vec<T> {
+    let rest = xs.slice(0, from)
+    rest.append_move(xs.slice(to, xs.len()))
+    rest
+}
+
+fn drops(ps: Vec<Piece>) -> str { std.text.join(ps.map { p => "DROP ${p.drop}" }, "; ") }
+
+/// The DELETE for the rows at positions `from..to`. They sit next to each other, so two row numbers are enough.
+fn row_cut(base: sqlite.Db, table: str, from: u64, to: u64) -> str needs { sqlite.Lib } {
+    let t = ident(table)
+    let k = row_key(base, table)
+    if k != "rowid" { return "DELETE FROM $t WHERE ($k) IN (SELECT $k FROM $t ORDER BY $k LIMIT ${to - from} OFFSET $from)" }
+    let ends = sqlite.query(base, "SELECT (SELECT rowid FROM $t ORDER BY rowid LIMIT 1 OFFSET $from), (SELECT rowid FROM $t ORDER BY rowid LIMIT 1 OFFSET ${to - 1})") catch { sqlite.Error { .. } => return "" }
+    "DELETE FROM $t WHERE rowid BETWEEN ${ends[0][0]} AND ${ends[0][1]}"
+}
+
+fn has_step(steps: Vec<Step>, n: u64) -> bool { steps.any { s => s.n == n } }
+
+/// The steps without those that name one of these tables.
+fn leaving(steps: Vec<Step>, names: Vec<str>) -> Vec<Step> { steps.filter { s => !(names.any { t => s.words.contains(t) }) } }
+
+/// May these steps go? A statement that changed rows may be a repair, so it goes only when its table goes. A PRAGMA that
+/// took effect changes how later statements run, so it goes only when none of them is left.
+fn fair(steps: Vec<Step>, rest: Vec<Step>, acted: Vec<u64>, here: Vec<str>) -> bool {
+    for s in steps {
+        if !acted.contains(s.n) || has_step(rest, s.n) { continue }
+        if s.pragma {
+            if (rest.any { r => r.n > s.n }) { return false }
+            continue
+        }
+        let names = all_names([s.fills.clone()], steps)
+        if (names.any { n => here.contains(n) }) || (rest.any { r => names.contains(r.makes) }) { return false }
+    }
+    true
+}
+
+/// The steps without those that drop one of these pieces of the schema. A step that drops what an earlier step made stays.
+fn undropped(steps: Vec<Step>, ps: Vec<Piece>) -> Vec<Step> {
+    steps.filter { s => s.drops_piece.is_empty() || !(ps.any { p => p.name == s.drops_piece }) || (steps.any { m => m.makes_piece == s.drops_piece && m.n < s.n }) }
+}
+
+/// These steps together with the other half of each pair: what makes a trigger, index or view, and what drops it.
+/// The second list holds the pieces that the schema itself makes.
+fn partners(steps: Vec<Step>, going: Vec<Step>, ps: Vec<Piece>) -> (Vec<u64>, Vec<Piece>) {
+    let all = going.map { s => s.n }
+    let owned: Vec<Piece> = []
+    for s in going {
+        if !s.makes_piece.is_empty() { for d in steps { if d.drops_piece == s.makes_piece && d.n > s.n { all.push(d.n); break } } }
+        if s.drops_piece.is_empty() { continue }
+        let makers = steps.filter { m => m.makes_piece == s.drops_piece && m.n < s.n }
+        if makers.len() > 0 { all.push(makers[makers.len() - 1].n) } else { for p in ps { if p.name == s.drops_piece { owned.push(p.clone()) } } }
+    }
+    (all, owned)
+}
+
+/// Everything that can still get smaller, as one number.
+fn weight(base: sqlite.Db, steps: Vec<Step>) -> u64 needs { sqlite.Lib } fails { sqlite.Error } {
+    let n = steps.len() + (number(base, "SELECT sum(length(sql)) FROM sqlite_schema") ?? 0)
+    for t in tables(base)? { n += count(base, t.name) }
+    n
+}
+
+/// Cuts pieces, tables, statements, rows and columns out of `base` until nothing more goes. `acted` holds the statements
+/// that changed rows or settings before the problem. Answers the statements that are left.
+pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<u64>, probe: Probe, mut run: Run) -> Vec<Step> needs { Machine } fails { sqlite.Error } {
+    let steps = all.clone()
+    while !stopped(run) {
+        let start = weight(base, steps)?
+        let ps = pieces(base)?
+        cut_runs(ps.len()) { from, to =>
+            // Something that the migration drops goes together with the statement that drops it.
+            let going = ps.slice(from, to)
+            let rest = undropped(steps, going)
+            let ok = try_cut(base, drops(going), rest, probe, mut run)
+            if ok { ps = without(ps, from, to); steps = rest.clone() }
+            ok
+        }
+        let names = tables(base)?.map { t => t.name.clone() }
+        cut_runs(names.len()) { from, to =>
+            // The statements about a table go with it.
+            let going = names.slice(from, to).map { t => t.lower() }
+            let left = without(names, from, to)
+            let change = std.text.join(names.slice(from, to).map { t => "DROP TABLE ${ident(t)}" }, "; ")
+            let on_them = (pieces(base) catch { sqlite.Error { .. } => [] }).filter { p => going.contains(p.table) }
+            let rest = undropped(leaving(steps, all_names(going, steps)), on_them)
+            let ok = fair(steps, rest, acted, left.map { t => t.lower() }) && try_cut(base, change, rest, probe, mut run)
+            if ok { steps = rest.clone() } else if to - from == 1 && rest.len() != steps.len() { ok = try_cut(base, change, steps, probe, mut run) }
+            if ok { names = left.clone() }
+            ok
+        }
+        let here = names.map { t => t.lower() }
+        ps = pieces(base)?
+        let line = steps.clone()
+        cut_runs(line.len()) { from, to =>
+            let (going, owned) = partners(steps, line.slice(from, to), ps)
+            // What a statement makes goes with it, and so does everything about that table.
+            let made = all_names(steps.filter { s => going.contains(s.n) && !s.makes.is_empty() && !here.contains(s.makes) }.map { s => s.makes.clone() }, steps).filter { n => !here.contains(n) }
+            let rest = leaving(steps.filter { s => !going.contains(s.n) }, made)
+            let ok = rest.len() == steps.len() || (fair(steps, rest, acted, here) && (if owned.len() == 0 { holds(base, "", rest, probe, mut run) } else { try_cut(base, drops(owned), rest, probe, mut run) }))
+            if ok { steps = rest.clone(); line = without(line, from, to); ps = ps.filter { p => !(owned.any { o => o.name == p.name }) } }
+            ok
+        }
+        for t in tables(base)? {
+            if t.is_virtual { continue }
+            cut_runs(count(base, t.name)) { from, to => try_cut(base, row_cut(base, t.name, from, to), steps, probe, mut run) }
+        }
+        for t in tables(base)? {
+            for c in columns(base, t.name) { let _ = try_cut(base, "ALTER TABLE ${ident(t.name)} DROP COLUMN ${ident(c)}", steps, probe, mut run) }
+        }
+        if weight(base, steps)? == start { break }
+    }
+    steps
+}

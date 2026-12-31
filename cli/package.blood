@@ -1,0 +1,7 @@
+Package {
+    name: "bugcut"
+    version: "0.1.0"
+    entry: "bugcut.main"
+    caps: [.Fs, .Env, .Stdio, .Process, .Scheduler, .Clock]
+    deps: [Dep { name: "sqlite", allow_ffi: true }]
+}

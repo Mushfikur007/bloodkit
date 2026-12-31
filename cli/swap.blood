@@ -1,0 +1,128 @@
+/// Replaces every value it can with a made-up one, and names the columns where it can't.
+namespace bugcut
+
+/// One table as separate values, each written the way SQLite's quote() writes it. Columns with the same `group` are
+/// joined by a foreign key and change together.
+pub struct Grid { pub table: str, pub sql: str, pub cols: Vec<str>, pub rows: Vec<Vec<str>>, pub group: Vec<u64> }
+
+/// The case before its migration: tables with rows, then views, triggers and indexes.
+pub struct Before { pub stamp: str, pub grids: Vec<Grid>, pub pieces: Vec<str> }
+
+pub fn before(db: sqlite.Db) -> Before needs { sqlite.Lib } fails { sqlite.Error } {
+    let grids: Vec<Grid> = []
+    let next: u64 = 0
+    for t in tables(db)? {
+        let cols = columns(db, t.name)
+        let each = std.text.join(cols.map { c => "quote(${ident(c)})" }, ", ")
+        let group: Vec<u64> = []
+        for _ in 0..cols.len() { group.push(next); next += 1 }
+        let rows: Vec<Vec<str>> = if t.is_virtual { [] } else { sqlite.query(db, "SELECT $each FROM ${ident(t.name)}")? }
+        grids.push(Grid { table: t.name.clone(), sql: bare(t.sql), cols, rows, group })
+    }
+    for i in 0..grids.len() {
+        for r in sqlite.query(db, "SELECT \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(f.\"table\") WHERE pk=f.seq+1)) FROM pragma_foreign_key_list(${text(grids[i].table)}) f")? {
+            if group_of(grids, grids[i].table, r[1]) is .Some(own) { if group_of(grids, r[0], r[2]) is .Some(theirs) {
+                for g in mut grids { for c in 0..g.group.len() { if g.group[c] == own { g.group[c] = theirs } } }
+            } }
+        }
+    }
+    Before { stamp: stamps(db)?, grids, pieces: pieces(db)?.map { p => bare(p.sql) } }
+}
+
+fn group_of(grids: Vec<Grid>, table: str, col: str) -> Option<u64> {
+    for g in grids { if alike(g.table, table) { for c in 0..g.cols.len() { if alike(g.cols[c], col) { return .Some(g.group[c]) } } } }
+    .None
+}
+
+/// The case before its migration as SQL.
+pub fn sql_of(b: Before) -> str {
+    let out = b.stamp.clone()
+    for g in b.grids {
+        out.push("${g.sql};\n")
+        for r in g.rows { out.push("INSERT INTO ${ident(g.table)}(${std.text.join(g.cols.map { c => ident(c) }, ", ")}) VALUES (${std.text.join(r, ", ")});\n") }
+    }
+    for p in b.pieces { out.push("$p;\n") }
+    out
+}
+
+/// A made-up value. Plain: 1, 2, 3 or 'a', 'b', 'c'. Shaped: with the length, sign and punctuation of the real one.
+pub fn stand_in(literal: str, k: u64, shaped: bool) -> str {
+    let bytes: [u8] = literal
+    let is_text = bytes[0] == '\''
+    if bytes[0] == 'X' {
+        let blob = "X'"
+        for _ in 0..(if shaped { bytes.len() - 3 } else { 2 }) { blob.push("1") }
+        blob.push("'")
+        return blob
+    }
+    if !shaped {
+        if !is_text { return if literal.contains(".") { "${k + 1}.5" } else { "${k + 1}" } }
+        let one = std.text.from_utf8_lossy([97 + (k % 26).to_u8()])
+        return if k < 26 { "'$one'" } else { "'$one$k'" }
+    }
+    let out = std.bytes.Bytes.new()
+    let n = (k % 9).to_u8()
+    let lead = true   // zeros in front of a number stay: losing them is a bug of its own
+    for b in bytes {
+        let digit = b >= '0' && b <= '9'
+        if digit && b == '0' && lead { out.push_byte(b); continue }
+        lead = !digit
+        if digit { out.push_byte('1' + n) }
+        else if b >= 192 { out.push_str("é") }
+        else if b >= 128 { }
+        else if is_text && b >= 'a' && b <= 'z' { out.push_byte('a' + n) }
+        else if is_text && b >= 'A' && b <= 'Z' { out.push_byte('A' + n) }
+        else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the case from its own text at `run.room/work.db` and looks for the problem in it.
+pub fn text_shows(b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    if stopped(run) { return false }
+    let path = "${run.room}/work.db"
+    clear(path)
+    let db = sqlite.open(path) catch { sqlite.Error { .. } => return false }
+    let built = try { let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; BEGIN; ${sql_of(b)} COMMIT")?; true } catch { sqlite.Error { .. } => false }
+    sqlite.close(db)
+    built && shows(steps, probe, mut run) && !stopped(run)
+}
+
+/// What could not be made up freely: columns that keep a real value, and columns where only the shape is real.
+pub struct Kept { pub real: Vec<str>, pub shape: Vec<str> }
+
+pub fn swap(mut b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> Kept needs { Machine } {
+    let kept = Kept { real: [], shape: [] }
+    let groups: Vec<u64> = []
+    for g in b.grids { for x in g.group { if !groups.contains(x) { groups.push(x) } } }
+    for x in groups {
+        let real: Vec<str> = []
+        let where_: Vec<str> = []
+        for g in b.grids { for c in 0..g.cols.len() { if g.group[c] == x {
+            where_.push("${g.table}.${g.cols[c]}")
+            for r in g.rows { if r[c] != "NULL" && !real.contains(r[c]) { real.push(r[c].clone()) } }
+        } } }
+        if real.len() == 0 { continue }
+        let done = false
+        for shaped in [false, true] {
+            // A shaped value that equals the real one hides nothing. A plain one is picked without looking, so there an equal
+            // value gives nothing away.
+            let bare_truth = false
+            for at in 0..real.len() { if shaped && stand_in(real[at], at, true) == real[at] { bare_truth = true } }
+            if bare_truth { continue }
+            let next = b.clone()
+            for g in mut next.grids { for c in 0..g.cols.len() { if g.group[c] == x { for r in mut g.rows {
+                if (real.find_index { v => v == r[c] }) is .Some(at) { r[c] = stand_in(real[at], at, shaped) }
+            } } } }
+            run.tries += 1
+            if text_shows(next, steps, probe, mut run) {
+                b = next.clone()
+                done = true
+                if shaped { kept.shape.append_move(where_.clone()) }
+                break
+            }
+        }
+        if !done { kept.real.append_move(where_) }
+    }
+    kept
+}

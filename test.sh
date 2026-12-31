@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds bugcut, then runs every test against that program. Arguments go to `blood test`.
+# BUGCUT=/path/to/bugcut tests a program that is built already.
+set -e
+cd "$(dirname "$0")"
+if [ -z "$BUGCUT" ]; then
+    BLOOD_CPU=generic blood build bugcut.main -o bugcut
+    BUGCUT="$PWD/bugcut"
+fi
+# The cases have to work in every plain sqlite3 on this machine.
+for s in /usr/bin/sqlite3 /opt/homebrew/opt/sqlite/bin/sqlite3; do [ -x "$s" ] && shells="$shells $s"; done
+export BUGCUT BUGCUT_FIXTURES="$PWD/tests/fixtures" BUGCUT_SHELLS="${BUGCUT_SHELLS:-$shells}"
+exec blood test "$@"

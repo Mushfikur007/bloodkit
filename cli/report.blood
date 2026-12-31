@@ -1,0 +1,76 @@
+/// The report: it describes the original database, so it is for the user and not for sharing.
+namespace bugcut
+
+/// 32500 becomes "32,500".
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    "${grouped(n / 1000)},${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+pub fn counted(n: u64, what: str) -> str { "${grouped(n)} $what${if n == 1 { "" } else { "s" }}" }
+
+pub fn seconds(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100} s" }
+
+/// A statement on one line, without its semicolon, at most 100 characters long.
+pub fn one_line(sql: str) -> str {
+    let s = std.text.join([w.clone() for w in sql.replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()], " ")
+    while s.ends_with(";") { s = s[0..s.len() - 1].trim().clone() }
+    if s.len() <= 100 { s } else { "${s[0..s.floor_char_boundary(100)]}..." }
+}
+
+/// One line of the report; what follows the first text stands below it.
+fn entry(mut out: str, label: str, lines: Vec<str>) {
+    let head = if label.is_empty() { "" } else { "$label:" }
+    for i in 0..lines.len() {
+        out.push(if i == 0 { head } else { "" })
+        for _ in (if i == 0 { head.len() } else { 0 })..19 { out.push(" ") }
+        out.push("${lines[i]}\n")
+    }
+}
+
+fn mode_lines(m: Mode) -> Vec<str> {
+    let out: Vec<str> = ["${m.why}, foreign keys ${if m.foreign_keys { "on" } else { "off" }}"]
+    if !m.idle.is_empty() { out.push("${m.idle} in the file has no effect there") }
+    out
+}
+
+fn sqlite_line(m: Mode) -> str needs { sqlite.Lib } {
+    "${sqlite.version()}, legacy_alter_table off, unknown double-quoted names are ${if m.names_only { "errors" } else { "read as text, so the case doesn't run on every build" }}"
+}
+
+pub fn report(f: Found, run: Run, ms: u64, path: str) -> str needs { sqlite.Lib } {
+    let out = ""
+    entry(mut out, "Problem", f.problem)
+    if !f.blame.is_empty() { entry(mut out, "Where", [f.blame.clone()]) }
+    if f.also.len() > 0 { entry(mut out, "Also", f.also) }
+    entry(mut out, "Mode", mode_lines(f.mode))
+    entry(mut out, "SQLite", [sqlite_line(f.mode)])
+    let (tables, rows, steps) = f.size_before
+    let left = f.before.grids.fold(0u64) { n, g => n + g.rows.len() }
+    entry(mut out, "Cut", ["${counted(tables, "table")} to ${grouped(f.before.grids.len())}, ${counted(rows, "row")} to ${grouped(left)}, ${counted(steps, "statement")} to ${f.steps.len()} (${counted(run.tries, "try").replace("trys", "tries")}, ${seconds(ms)})"])
+    entry(mut out, "Real values left", [listed(f.kept.real)])
+    entry(mut out, "Same shape", [listed(f.kept.shape)])
+    entry(mut out, "Values in SQL", if f.in_sql.len() == 0 { ["none"] } else { f.in_sql.clone() })
+    let (version, id) = kept_numbers(f.before.stamp)
+    if version != "0" || id != "0" { entry(mut out, "Kept numbers", ["user_version $version, application_id $id"]) }
+    if run.late > 0 { entry(mut out, "Time limit", ["${counted(run.late, "try").replace("trys", "tries")} hit it, so another run can give another case"]) }
+    out.push("Wrote $path. Run it with: sqlite3 new.db < $path\n")
+    out
+}
+
+fn kept_numbers(stamp: str) -> (str, str) {
+    let (version, id) = ("0", "0")
+    for l in stamp.split("\n") {
+        if l.starts_with("PRAGMA user_version=") { version = l.replace("PRAGMA user_version=", "").replace(";", "") }
+        if l.starts_with("PRAGMA application_id=") { id = l.replace("PRAGMA application_id=", "").replace(";", "") }
+    }
+    (version, id)
+}
+
+pub fn all_well(m: Mode) -> str needs { sqlite.Lib } {
+    let out = "No damage found\n"
+    entry(mut out, "Mode", mode_lines(m))
+    entry(mut out, "SQLite", [sqlite_line(m)])
+    out
+}

@@ -1,0 +1,60 @@
+/// The case: a SQL file that shows the problem in plain sqlite3. Everybody may read it, so it holds nothing real that it doesn't name.
+namespace bugcut
+
+pub const VERSION: str = "0.1.0"
+pub const SIGNATURE: str = "-- Made with bugcut "
+
+/// Everything that a finished run knows.
+pub struct Found {
+    /// What happened, for the report, and without anything about the original, for the header.
+    pub problem: Vec<str>
+    pub headline: str
+    pub blame: str
+    pub also: Vec<str>
+    pub mode: Mode
+    pub size_before: (u64, u64, u64)
+    pub before: Before
+    pub steps: Vec<Step>
+    pub kept: Kept
+    /// Statements that show a silent loss.
+    pub closing: str
+    /// Every value that still stands in SQL, with its place.
+    pub in_sql: Vec<str>
+}
+
+pub fn listed(xs: Vec<str>) -> str { if xs.len() == 0 { "none" } else { std.text.join(xs, ", ") } }
+
+pub fn case_text(f: Found) -> str needs { sqlite.Lib } {
+    let out = "$SIGNATURE$VERSION and SQLite ${sqlite.version()}.\n-- ${f.headline}\n-- Columns that still hold real values: ${listed(f.kept.real)}\n-- Columns whose made-up values keep the real shape: ${listed(f.kept.shape)}\nPRAGMA foreign_keys=OFF;\n${sql_of(f.before)}"
+    if f.steps.len() > 0 {
+        let body = std.text.join(f.steps.map { s => s.sql.clone() }, "\n")
+        out.push("-- the migration\nPRAGMA legacy_alter_table=OFF;\nPRAGMA foreign_keys=${if f.mode.foreign_keys { "ON" } else { "OFF" }};\n")
+        out.push(if f.mode.one { "BEGIN;\n$body\nCOMMIT;\n" } else { "$body\n" })
+    }
+    if !f.closing.is_empty() { out.push("-- what it shows\n${f.closing}\n") }
+    out
+}
+
+/// Values in the SQL of the case. `known` holds every name in it, so a double-quoted name is no value.
+pub fn listed_values(b: Before, steps: Vec<Step>, seen: Vec<str>) -> Vec<str> {
+    let known = seen.clone()
+    for g in b.grids { known.push(g.table.lower()); for c in g.cols { known.push(c.lower()) } }
+    let out: Vec<str> = []
+    for g in b.grids { note(mut out, values_in(g.sql, known), "table ${g.table}") }
+    for p in b.pieces { let w = p.split(" "); note(mut out, values_in(p, known), "${w[1]} ${w[2]}".lower()) }
+    for i in 0..steps.len() { note(mut out, values_in(steps[i].sql, known), "statement ${i + 1}") }
+    out
+}
+
+/// Each value once, with every place where it stands.
+fn note(mut out: Vec<str>, values: Vec<str>, place: str) {
+    for v in values {
+        if (out.find_index { o => o.starts_with("$v in ") }) is .Some(i) { out[i] = "${out[i]}, $place" } else { out.push("$v in $place") }
+    }
+}
+
+/// May bugcut write here? Only where nothing is, or over a case of its own.
+pub fn may_write(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return true }
+    (std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }).starts_with(SIGNATURE)
+}

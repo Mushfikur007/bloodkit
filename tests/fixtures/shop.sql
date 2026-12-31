@@ -1,0 +1,26 @@
+-- 12 tables and 32,500 rows. Two users share an e-mail address. Eight tables have nothing to do with anything.
+CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT, created_at TEXT);
+CREATE TABLE products(id INTEGER PRIMARY KEY, title TEXT, price INTEGER);
+CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, total INTEGER, note TEXT);
+CREATE TABLE order_items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER REFERENCES products(id), qty INTEGER);
+CREATE TABLE other_0(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_1(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_2(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_3(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_4(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_5(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_6(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TABLE other_7(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) SELECT i FROM n;
+INSERT INTO users SELECT i, 'SECRET Name ' || i, 'user' || iif(i = 713, 42, i) || '@example.com', '2026-01-01' FROM n WHERE i <= 1000;
+INSERT INTO products SELECT i, 'SECRET Product ' || i, i * 10 FROM n WHERE i <= 500;
+INSERT INTO orders SELECT i, 1 + i % 1000, i, 'SECRET note' FROM n WHERE i <= 5000;
+INSERT INTO order_items SELECT i, 1 + i % 5000, 1 + i % 500, 1 FROM n;
+INSERT INTO other_0 SELECT i, 'SECRET' || i, i FROM n WHERE i <= 2000;
+INSERT INTO other_1 SELECT * FROM other_0;
+INSERT INTO other_2 SELECT * FROM other_0;
+INSERT INTO other_3 SELECT * FROM other_0;
+INSERT INTO other_4 SELECT * FROM other_0;
+INSERT INTO other_5 SELECT * FROM other_0;
+INSERT INTO other_6 SELECT * FROM other_0;
+INSERT INTO other_7 SELECT * FROM other_0;
