@@ -95,6 +95,14 @@ test "values in a trigger and in the migration are listed, whatever their quotes
     }
 }
 
+test "a value in a unique index is listed with the name of the index" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, kind TEXT); INSERT INTO t VALUES(1, 'SECRET', '5550001111'), (2, 'SECRET', 'x'); CREATE UNIQUE INDEX \"Only One\" ON t(a) WHERE kind = '5550001111';", "UPDATE t SET kind = '5550001111';\n", "")?
+        ended(r, 1)
+        holds("values in SQL", r.out, "'5550001111' in index only one, statement 1")
+    }
+}
+
 test "the numbers that an app keeps in the file stay and are listed" {
     provide { std.sys.Host } {
         let r = migrate("PRAGMA user_version=3; PRAGMA application_id=77; CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');", "CREATE UNIQUE INDEX u ON users(email);\n", "")?

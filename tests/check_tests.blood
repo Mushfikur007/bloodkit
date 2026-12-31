@@ -142,3 +142,12 @@ test "bad input for --check" {
         }
     }
 }
+
+test "quoted names of indexes, views and constraints are no values" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE \"Items\"(\"Id\" INTEGER CONSTRAINT \"PK_Items\" PRIMARY KEY, \"Kind\" TEXT); CREATE UNIQUE INDEX \"IX_Items_Kind\" ON \"Items\"(\"Kind\"); INSERT INTO \"Items\" VALUES(1, 'SECRET'); CREATE VIEW \"All Items\" AS SELECT \"Kind\" AS \"Sort\" FROM \"Items\";"
+        let r = check(sql, "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'an index' FROM sqlite_schema i, sqlite_schema v, \\\"Items\\\" WHERE i.name = 'IX_Items_Kind' AND v.type = 'view'\"\n", "--match 'an index'")?
+        ended(r, 1)
+        want("values in SQL", line(r, "Values in SQL"), "none")
+    }
+}

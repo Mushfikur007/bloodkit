@@ -76,7 +76,7 @@ pub fn listed_values(b: Before, steps: Vec<Step>, seen: Vec<str>) -> Vec<str> {
     for g in b.grids { known.push(g.table.lower()); for c in g.cols { known.push(c.lower()) } }
     let out: Vec<str> = []
     for g in b.grids { note(mut out, values_in(g.sql, known), "table ${g.table}") }
-    for p in b.pieces { let w = p.split(" "); note(mut out, values_in(p, known), "${w[1]} ${w[2]}".lower()) }
+    for p in b.pieces { note(mut out, values_in(p, known), step_of(0, p).makes_piece) }
     for i in 0..steps.len() { note(mut out, values_in(steps[i].sql, known), "statement ${i + 1}") }
     out
 }
