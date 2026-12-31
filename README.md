@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="BloodKit. Cut your database down to the bug." width="100%">
+  <img src="assets/banner.svg" alt="bugcut. Cut your database down to the bug." width="100%">
 </p>
 
 <p align="center">
@@ -11,10 +11,10 @@
 
 Some bugs show up only on a real database. That database is too big to read and too private to share, so the bug report stalls at "can't reproduce".
 
-BloodKit takes the database and the problem, cuts away everything that doesn't matter, and swaps real values for made-up ones. You get a short SQL file that shows the same bug in plain `sqlite3`.
+**bugcut** takes the database and the problem, cuts away everything that doesn't matter, and swaps real values for made-up ones. You get a short SQL file that shows the same bug in plain `sqlite3`.
 
 > [!NOTE]
-> **BloodKit is in design. There is nothing to install yet.** A working prototype produced every result on this page. Watch the repository to hear about the first release.
+> **bugcut is in design. There is nothing to install yet.** A working prototype produced every result on this page. Watch the repository to hear about the first release.
 
 ## From 32,500 rows to 2
 
@@ -54,24 +54,24 @@ This is the planned command line for v0.1. It may still change.
 
 ```sh
 # A migration that fails, loses rows or breaks foreign keys
-bloodkit shrink shop.db --migration 0042.sql
+bugcut shop.db --migration 0042.sql
 
 # Any bug your own script can detect
-bloodkit shrink shop.db --check "python repro.py" --match "total is negative"
+bugcut shop.db --check "python repro.py" --match "total is negative"
 ```
 
-Your script gets the path of each smaller copy in `BLOODKIT_DB`. A JSON report and clear exit codes make it easy to run in CI.
+Your script gets the path of each smaller copy in `BUGCUT_DB`. Clear exit codes make it easy to run in CI.
 
 ## How it works
 
-1. **Copy.** BloodKit opens the original read-only and works on a private copy.
+1. **Copy.** bugcut opens the original read-only and works on a private copy.
 2. **Look.** It runs the migration or your script to see the problem first.
 3. **Sample.** It tries a few rows from each table first, because that is often enough.
 4. **Cut.** It removes half, then a quarter, down to single tables, rows, columns and statements. A cut stays only if the same bug still shows.
 5. **Swap.** It replaces real values with made-up ones. A value the bug depends on stays.
 6. **Confirm.** It rebuilds the database from the SQL file and looks for the bug again.
 
-This is called test case reduction. [C-Reduce](https://github.com/csmith-project/creduce) does it for C programs, and [DBReduce](https://github.com/0then0/dbreduce) does it for rows and tables in Postgres. BloodKit does it for SQLite. It also cuts columns and migration statements, and replaces real values.
+This is called test case reduction. [C-Reduce](https://github.com/csmith-project/creduce) does it for C programs, and [DBReduce](https://github.com/0then0/dbreduce) does it for rows and tables in Postgres. bugcut does it for SQLite. It also cuts columns and migration statements, and replaces real values.
 
 ## Prototype results
 
@@ -90,11 +90,11 @@ All test databases are made up. Measured on 30 December 2026 on one Mac (arm64) 
 
 v0.1 follows these rules:
 
-- BloodKit only reads the original database. It refuses a migration that opens another file.
-- BloodKit asks for no network access. Your own script runs with your rights, like any other command.
-- BloodKit tries to replace every row value, so nothing depends on guessing which columns are private.
-- Table names, column names and text inside your SQL stay. BloodKit lists that text so you can check it before you share the file.
-- BloodKit never calls a case anonymous. If the bug needs a real value, that value stays and the report names its column.
+- bugcut only reads the original database. It refuses a migration that opens another file.
+- bugcut asks for no network access. Your own script runs with your rights, like any other command.
+- bugcut tries to replace every row value, so nothing depends on guessing which columns are private.
+- Table names, column names and text inside your SQL stay. bugcut lists that text so you can check it before you share the file.
+- bugcut never calls a case anonymous. If the bug needs a real value, that value stays and the report names its column.
 
 ## Roadmap
 
@@ -104,10 +104,10 @@ v0.1 follows these rules:
 
 ## Get involved
 
-The design is still open. If you have a bug that shows up on only one database, [open an issue](https://github.com/Mushfikur007/bloodkit/issues/new) and describe it. Please don't attach real data.
+The design is still open. If you have a bug that shows up on only one database, [open an issue](https://github.com/Mushfikur007/bugcut/issues/new) and describe it. Please don't attach real data.
 
 ## License
 
 [MIT](LICENSE) © 2026 Mushfikur Rahman
 
-BloodKit is an independent project. It isn't affiliated with the Blood language project.
+bugcut is an independent project. It isn't affiliated with the Blood language project.
