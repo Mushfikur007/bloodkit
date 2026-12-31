@@ -1,0 +1,8 @@
+namespace bugcut_tests
+
+test "the tests call one of the plain sqlite3 shells that the cases run in" {
+    provide { std.sys.Host } {
+        let r = sh("command -v sqlite3")?
+        holds("BUGCUT_SHELLS", " ${std.sys.Env.var("BUGCUT_SHELLS") ?? ""} ", " ${r.out.trim()} ")
+    }
+}
