@@ -1,0 +1,159 @@
+/// Random migrations with a culprit that a judge finds by itself: plain sqlite3 runs them statement by statement. The
+/// finished case has to blame a statement that the judge blames in the full database.
+namespace bugcut_tests
+
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    (d.state >> 11) % sides
+}
+
+fn pick(mut d: Dice, from: Vec<str>) -> str { from[roll(mut d, from.len())].clone() }
+
+const NAMES: str = "id INTEGER PRIMARY KEY, name TEXT"
+const TRAPS: str = "CREATE TRIGGER trap AFTER UPDATE ON users BEGIN DELETE FROM orders WHERE user_id = new.id; END;|CREATE TRIGGER trap AFTER UPDATE ON teams BEGIN DELETE FROM orders WHERE team_id = new.id; END;|CREATE TRIGGER trap AFTER UPDATE ON orders BEGIN DELETE FROM items WHERE order_id = new.id; END;|CREATE TRIGGER trap AFTER UPDATE ON users BEGIN UPDATE users SET name = name WHERE 0; END;"
+
+/// The columns of a child table; each key is there with this chance in ten, and deletes, empties or keeps its rows.
+fn child(mut d: Dice, table: str, chance: u64) -> str {
+    let out = "id INTEGER PRIMARY KEY"
+    for c in (if table == "orders" { "user_id users|team_id teams" } else { "order_id orders" }).split("|") {
+        let w = c.split(" ")
+        out.push(", ${w[0]} INTEGER")
+        if roll(mut d, 10) < chance { out.push(" REFERENCES ${w[1]}(id) ${pick(mut d, ["ON DELETE CASCADE", "ON DELETE CASCADE", "ON DELETE SET NULL", ""])}") }
+    }
+    out
+}
+
+fn table_again(mut d: Dice, table: str) -> Vec<str> {
+    let columns = match table { "orders" => "id, user_id, team_id", "items" => "id, order_id", _ => "id, name" }
+    let body = if table == "orders" || table == "items" { child(mut d, table, 6) } else { NAMES.clone() }
+    ["CREATE TABLE ${table}_new($body);", "INSERT INTO ${table}_new SELECT $columns FROM $table;", "DROP TABLE $table;", "ALTER TABLE ${table}_new RENAME TO $table;"]
+}
+
+struct Trial { setup: str, steps: Vec<str>, one: bool, bug: str, query: str }
+
+fn trial(mut d: Dice) -> Trial {
+    let setup = ""
+    let orders = child(mut d, "orders", 10)
+    let items = child(mut d, "items", 10)
+    let bodies: Vec<str> = ["users($NAMES)", "teams($NAMES)", "orders($orders)", "items($items)"]
+    while bodies.len() > 0 { let at = roll(mut d, bodies.len()); setup.push("CREATE TABLE ${bodies[at]};\n"); let _ = bodies.remove(at) ?? "" }
+    let (users, teams, rows) = if roll(mut d, 2) == 0 { (5u64, 4u64, 40u64) } else { (12u64, 6u64, 60u64) }
+    setup.push("${upto(users)} INSERT INTO users SELECT i, ' SECRET' || i FROM n;\n${upto(teams)} INSERT INTO teams SELECT i, 't' || i FROM n;\n${upto(rows)} INSERT INTO orders SELECT i, 1 + i % $users, 1 + i % $teams FROM n;\n${upto(2 * rows)} INSERT INTO items SELECT i, 1 + i % $rows FROM n;\n")
+    if roll(mut d, 2) == 0 { setup.push("${pick(mut d, TRAPS.split("|"))}\n") }
+    if roll(mut d, 3) == 0 { setup.push("CREATE INDEX by_user ON orders(user_id);\n") }
+    let one = roll(mut d, 10) < 6
+    let steps: Vec<str> = []
+    for _ in 0..2 + roll(mut d, 5) {
+        let k = roll(mut d, 100)
+        if k < 35 { steps.append_move(table_again(mut d, pick(mut d, ["users", "teams", "orders", "items"]))) }
+        else if k < 47 { steps.push("DROP TABLE ${pick(mut d, ["users", "teams"])};") }
+        else if k < 57 { steps.push(pick(mut d, ["DROP TRIGGER IF EXISTS trap;", "DROP TRIGGER trap;"])) }
+        else if k < 67 { steps.push(pick(mut d, TRAPS.split("|")).replace("TRIGGER trap", pick(mut d, ["TRIGGER trap", "TRIGGER IF NOT EXISTS trap"]))) }
+        else if k < 80 { steps.push(pick(mut d, ["UPDATE users SET name = trim(name);", "UPDATE teams SET name = upper(name);", "UPDATE orders SET team_id = team_id;", "UPDATE users SET name = name WHERE id > 3;"])) }
+        else if k < 88 { steps.push(pick(mut d, ["DELETE FROM teams WHERE id > 5;", "DELETE FROM users WHERE id % 2 = 0;", "INSERT OR REPLACE INTO users SELECT id, name FROM users;", "DELETE FROM items WHERE order_id > 20;"])) }
+        else if k < 94 { steps.push(pick(mut d, ["CREATE INDEX i${roll(mut d, 9)} ON orders(team_id);", "ALTER TABLE users ADD COLUMN c${roll(mut d, 9)} TEXT;"])) }
+        else if !one { steps.push(pick(mut d, ["PRAGMA foreign_keys=OFF;", "PRAGMA foreign_keys=ON;"])) }
+    }
+    let (bug, query) = match roll(mut d, 4) {
+        0 => ("orders are gone", "SELECT 'orders are gone' WHERE NOT EXISTS (SELECT 1 FROM orders)")
+        1 => ("user without orders", "SELECT 'user without orders' FROM users WHERE id NOT IN (SELECT user_id FROM orders WHERE user_id IS NOT NULL) LIMIT 1")
+        2 => ("team without orders", "SELECT 'team without orders' FROM teams WHERE id NOT IN (SELECT team_id FROM orders WHERE team_id IS NOT NULL) LIMIT 1")
+        _ => ("order without items", "SELECT 'order without items' FROM orders WHERE id NOT IN (SELECT order_id FROM items WHERE order_id IS NOT NULL) LIMIT 1")
+    }
+    Trial { setup, steps, one, bug: bug.clone(), query: query.clone() }
+}
+
+/// What the judge sees after each statement, from none to all: the bug ("bug"), nothing ("fine"), or no answer ("away").
+/// Empty when a statement fails.
+fn judge(setup: str, steps: Vec<str>, t: Trial, only_ends: bool) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let script = ""
+    for i in 0..steps.len() + 1 {
+        if only_ends && i > 0 && i < steps.len() { continue }
+        let part = std.text.join(steps.slice(0, i), "\n")
+        // In between a table may be away, and after that error the shell would stop at once. The whole migration is known to work by then.
+        script.push(".open :memory:\n.bail ${if only_ends { "on" } else { "off" }}\nPRAGMA legacy_alter_table=OFF;\nPRAGMA foreign_keys=OFF;\n$setup\nPRAGMA foreign_keys=ON;\n${if t.one { "BEGIN;\n$part\nCOMMIT;" } else { part }}\n.bail off\nSELECT 'state';\nSELECT iif(count(*) > 0, 'bug', 'fine') FROM (${t.query});\n")
+    }
+    put("judge.sql", script)?
+    let r = sh("sqlite3 < judge.sql 2> /dev/null")?
+    let out: Vec<str> = []
+    for l in r.out.split("\n") { if l == "state" { out.push("away") } else if l == "bug" || l == "fine" { let i = out.len() - 1; out[i] = l.clone() } }
+    if out.len() == (if only_ends { 2 } else { steps.len() + 1 }) { out } else { [] }
+}
+
+/// The statements after the last point where all was fine, up to where the bug is there.
+fn culprits(states: Vec<str>, steps: Vec<str>) -> Vec<str> {
+    if states.len() == 0 || states[states.len() - 1] != "bug" { return [] }
+    let fine = states.len()
+    for i in 0..states.len() { if states[i] == "fine" { fine = i } }
+    if fine == states.len() { return [] }
+    let bug = fine + 1
+    while states[bug] != "bug" { bug += 1 }
+    steps.slice(fine, bug)
+}
+
+/// One random migration. False when it has no bug to find.
+fn one_trial(mut d: Dice) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let t = trial(mut d)
+    let ends = judge(t.setup, t.steps, t, true)?
+    if ends.len() < 2 || ends[0] != "fine" || ends[1] != "bug" { return false }
+    let full = culprits(judge(t.setup, t.steps, t, false)?, t.steps)
+    make("a.db", t.setup)?
+    put("m.sql", std.text.join(t.steps, "\n"))?
+    put("check.sh", "sqlite3 \"$$BUGCUT_DB\" \"${t.query}\"\n")?
+    let r = bugcut("a.db --migration m.sql --check 'exec sh check.sh' --match '${t.bug}' ${if t.one { "" } else { "--no-transaction" }}")?
+    if full.len() == 0 { std.test.fail_msg("the judge finds no culprit in\n${std.text.join(t.steps, "\n")}") }
+    let story = "${std.text.join(t.steps, "\n")}\nthe full database blames: ${std.text.join(full, " ")}"
+    if r.code != 1 { std.test.fail_msg("exit code ${r.code}\n${r.out}${r.err}$story") }
+    let parts = read("case.sql")?.split("-- the migration\n")
+    let left: Vec<str> = []
+    for l in parts[1].split("\n") { if !l.is_empty() && l != "BEGIN;" && l != "COMMIT;" { left.push(l.clone()) } }
+    left = left.slice(2, left.len())   // the two settings that bugcut writes itself
+    let got = culprits(judge(parts[0], left, t, false)?, left)
+    if got.len() == 0 || !(got.all { g => full.contains(g) }) { std.test.fail_msg("the case blames: ${std.text.join(got, " ")}\n$story\n${r.out}") }
+    true
+}
+
+/// Looks at random migrations until 25 of them had a bug.
+fn hunt(seed: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let d = Dice { state: 88172645463325252 + seed * 1000003 }
+    let found: u64 = 0
+    for _ in 0..2000 { if one_trial(mut d)? { found += 1; if found == 25 { return } } }
+    std.test.fail_msg("only $found of 2,000 migrations had a bug")
+}
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 1 of 8" { provide { std.sys.Host } { hunt(1)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 2 of 8" { provide { std.sys.Host } { hunt(2)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 3 of 8" { provide { std.sys.Host } { hunt(3)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 4 of 8" { provide { std.sys.Host } { hunt(4)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 5 of 8" { provide { std.sys.Host } { hunt(5)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 6 of 8" { provide { std.sys.Host } { hunt(6)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 7 of 8" { provide { std.sys.Host } { hunt(7)? } }
+
+@tag("slow")
+@timeout(ms: 1800000)
+test "random migrations blame what the full database blames, 8 of 8" { provide { std.sys.Host } { hunt(8)? } }
