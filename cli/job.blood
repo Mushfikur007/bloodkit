@@ -136,6 +136,8 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
 }
 
 fn keep_foreign_files(path: str) needs { std.sys.Fs } fails { End } {
+    let folder = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if !(std.sys.Fs.exists(if folder.is_empty() { "." } else { folder }) ?? false) { fail End { code: 2, why: "the folder of $path doesn't exist" } }
     if !may_write(path) { fail End { code: 2, why: "$path exists and bugcut didn't write it. Choose another file with -o" } }
 }
 

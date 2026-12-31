@@ -95,3 +95,13 @@ test "foreign keys can be switched off" {
         want("mode", line(r, "Mode"), "one transaction (the default), foreign keys off")
     }
 }
+
+test "a case that could not be written is refused before any work" {
+    provide { std.sys.Host } {
+        make("a.db", TWO)?
+        put("m.sql", FAILS)?
+        let r = bugcut("a.db --migration m.sql -o nofolder/case.sql")?
+        ended(r, 2)
+        want("stderr", r.err, "bugcut: the folder of nofolder/case.sql doesn't exist\n")
+    }
+}
