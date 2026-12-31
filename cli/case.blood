@@ -118,11 +118,15 @@ pub fn flat(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+fn acts(s: Step) -> bool { s.makes_piece.starts_with("view ") || s.makes_piece.starts_with("trigger ") }
+
 pub fn case_text(f: Found) -> str needs { sqlite.Lib } {
     let out = "$SIGNATURE$VERSION and SQLite ${sqlite.version()}.\n-- ${flat(f.story.headline)}\n-- Columns that still hold real values: ${flat(listed(f.kept.real))}\n-- Columns whose made-up values keep the real shape: ${flat(listed(f.kept.shape))}\nPRAGMA foreign_keys=OFF;\n${sql_of(f.before)}"
     if f.steps.len() > 0 {
         let body = std.text.join(f.steps.map { s => s.sql.clone() }, "\n")
-        out.push("-- the migration\nPRAGMA legacy_alter_table=OFF;\nPRAGMA foreign_keys=${if f.mode.foreign_keys { "ON" } else { "OFF" }};\n")
+        // The sqlite3 shell doesn't trust the schema as an app's SQLite does: it refuses some functions and tables there.
+        let trusts = (f.before.pieces.any { p => acts(step_of(0, p)) }) || (f.steps.any { s => acts(s) })
+        out.push("-- the migration\nPRAGMA legacy_alter_table=OFF;\n${if trusts { "PRAGMA trusted_schema=ON;\n" } else { "" }}PRAGMA foreign_keys=${if f.mode.foreign_keys { "ON" } else { "OFF" }};\n")
         out.push(if f.mode.one { "BEGIN;\n$body\nCOMMIT;\n" } else { "$body\n" })
     }
     if !f.closing.is_empty() { out.push("-- what it shows\n${f.closing}\n") }

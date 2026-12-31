@@ -651,3 +651,23 @@ test "an error about a missing table keeps every other table that a key names" {
         want("the case", shown("case.sql")?, "no such table: main.team")
     }
 }
+
+// ---- What the first run on macOS 15 found.
+
+test "views and triggers do the same in the sqlite3 shell as in an app" {
+    provide { std.sys.Host } {
+        // An app's SQLite trusts the schema and the shell doesn't: there a view can't call pragma_table_info().
+        let notes = "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT); ${upto(50)} INSERT INTO notes SELECT i, 'note ' || i FROM n;"
+        let view = migrate("$notes CREATE VIEW cols AS SELECT p.name AS name FROM pragma_table_info('notes') p; CREATE TABLE log(name TEXT UNIQUE); INSERT INTO log VALUES('title');", "INSERT INTO log SELECT name FROM cols;\n", "")?
+        ended(view, 1)
+        want("the case with a view", shown("case.sql")?, "UNIQUE constraint failed: log.name")
+        // SQLite 3.43 also refuses a trigger that writes to FTS5. This index lags, so the trigger's 'delete' fails.
+        let trigger = migrate("$notes CREATE VIRTUAL TABLE f USING fts5(title, content='notes', content_rowid='id'); CREATE TRIGGER au AFTER UPDATE ON notes BEGIN INSERT INTO f(f, rowid, title) VALUES('delete', old.id, old.title); END;", "UPDATE notes SET title = upper(title);\n", "")?
+        ended(trigger, 1)
+        want("the case with a trigger", shown("case.sql")?, "database disk image is malformed")
+        // the migration can make them too
+        let made = migrate("$notes CREATE TABLE log(name TEXT UNIQUE); INSERT INTO log VALUES('title');", "CREATE VIEW cols AS SELECT p.name AS name FROM pragma_table_info('notes') p;\nINSERT INTO log SELECT name FROM cols;\n", "")?
+        ended(made, 1)
+        want("the case that makes its view", shown("case.sql")?, "UNIQUE constraint failed: log.name")
+    }
+}

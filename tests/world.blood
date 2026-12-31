@@ -22,8 +22,8 @@ pub fn fixture(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.s
 
 /// Builds a database with the plain sqlite3 shell.
 pub fn make(name: str, sql: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
-    // The stock shell protects the schema; a few tests have to write a broken one.
-    put("make.sql", ".dbconfig defensive off\n$sql")?
+    // The stock shell protects the schema and doesn't trust it. A few tests write a broken one, and an app's SQLite trusts it.
+    put("make.sql", ".dbconfig defensive off\nPRAGMA trusted_schema=ON; $sql")?
     let r = sh("rm -f $name $name-wal $name-shm $name-journal; sqlite3 -bail $name < make.sql")?
     if r.code != 0 { std.test.fail_msg("could not build $name: ${r.err}") }
 }
