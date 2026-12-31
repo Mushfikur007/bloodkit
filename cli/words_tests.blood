@@ -22,6 +22,13 @@ test "what a trigger writes to, and calls into the sqlite3 shell" {
     assert shell_call(step("SELECT a, edit('x', 'y')")) == "edit"
     assert shell_call(step("INSERT INTO t SELECT \"writefile\"('a', x) FROM u")) == "writefile"
     assert shell_call(step("INSERT INTO edit(id) VALUES(1)")) == ""
+    // behind ON stands a table only in an index
+    assert shell_call(step("CREATE VIEW v AS SELECT 1 FROM a JOIN b ON edit('x', 'y')")) == "edit"
+    assert shell_call(step("CREATE UNIQUE INDEX i ON edit(id)")) == ""
+    assert shell_call(step("CREATE INDEX i ON edit(id) WHERE edit(id)")) == "edit"
+    assert shell_call(step("CREATE VIEW edit(id) AS SELECT 1")) == ""
+    assert shell_call(step("WITH RECURSIVE edit(n) AS (SELECT 1) SELECT n FROM edit")) == ""
+    assert shell_call(step("SELECT Edit /* */ \u{0C}\t('x', 'y')")) == "edit"
 }
 
 test "comments go, and everything else stays as it is" {

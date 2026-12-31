@@ -57,3 +57,12 @@ test "a full temporary folder is no answer about the bug" {
         want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
     }
 }
+
+test "a signal during the cutting blames nothing that was still to be cut" {
+    provide { std.sys.Host } {
+        // The sixth run is the first try, and that would take the view away.
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); CREATE VIEW v AS SELECT edit('x', 'touch pwned') AS w;", "echo x >> runs\n[ $$(wc -l < runs) = 6 ] && { kill -INT $$PPID; sleep 5; }\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'bug' FROM t\"\n", "--match bug")?
+        ended(r, 3)
+        holds("stderr", r.err, "stopped")
+    }
+}

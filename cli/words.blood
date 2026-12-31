@@ -197,11 +197,13 @@ pub fn written_by(trigger: str) -> Vec<str> {
     out
 }
 
-/// A function of the sqlite3 shell that this statement calls, or "". A table can have the same name.
+/// A function of the sqlite3 shell that this statement calls, or "". A table or a view can have the same name.
 pub fn shell_call(s: Step) -> str {
+    // Behind ON stands a table in an index, and a condition everywhere else.
+    let before_a_name = if s.makes_piece.starts_with("index ") { "on" } else { "into table view exists references with recursive ." }
     for i in 1..s.words.len() {
         if s.words[i] != "(" || !one_of("edit writefile load_extension", s.words[i - 1]) { continue }
-        if i < 2 || !one_of("into table exists references on with .", s.words[i - 2]) { return s.words[i - 1].clone() }
+        if i < 2 || !one_of(before_a_name, s.words[i - 2]) { return s.words[i - 1].clone() }
     }
     ""
 }

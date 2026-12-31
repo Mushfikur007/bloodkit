@@ -671,3 +671,88 @@ test "views and triggers do the same in the sqlite3 shell as in an app" {
         want("the case that makes its view", shown("case.sql")?, "UNIQUE constraint failed: log.name")
     }
 }
+
+// ---- Functions of the sqlite3 shell in the database.
+
+/// The migration would give a case, but `what` in it calls a function of the shell.
+fn refused(sql: str, migration: str, what: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let r = migrate(sql, migration, "")?
+    ended(r, 2)
+    holds("stderr", r.err, what)
+    want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+}
+
+test "a view in the case that calls a function of the sqlite3 shell is bad input" {
+    provide { std.sys.Host } {
+        refused("CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT writefile('pwned', 'x') AS w FROM a;", "CREATE TABLE v(id);\n", "view v calls writefile()")?
+        refused("CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT a.id FROM a JOIN a b ON edit('x', 'touch pwned');", "CREATE TABLE v(id);\n", "view v calls edit()")?
+    }
+}
+
+test "a trigger in the case that calls a function of the sqlite3 shell is bad input" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT edit('x', 'touch pwned'); END;"
+        refused(sql, "CREATE TRIGGER t AFTER DELETE ON a BEGIN SELECT 1; END;\n", "trigger t calls edit()")?
+        // here the migration fires it
+        refused(sql, "INSERT INTO a VALUES(1);\n", "trigger t calls edit()")?
+    }
+}
+
+test "a column default in the case that calls a function of the sqlite3 shell is bad input" {
+    provide { std.sys.Host } { refused("CREATE TABLE a(id INTEGER PRIMARY KEY, n TEXT DEFAULT (load_extension('x')));", "ALTER TABLE a ADD COLUMN n TEXT;\n", "table a calls load_extension()")? }
+}
+
+test "a CHECK that calls a function of the sqlite3 shell is bad input" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE a(id INTEGER PRIMARY KEY, n TEXT CHECK (Edit(n, 'touch pwned') > 0));"
+        refused(sql, "ALTER TABLE a ADD COLUMN n TEXT;\n", "table a calls edit()")?
+        refused(sql, "INSERT INTO a VALUES(1, 'x');\n", "table a calls edit()")?
+    }
+}
+
+test "an index that calls a function of the sqlite3 shell is bad input" {
+    provide { std.sys.Host } {
+        // the shell makes no such index, but an app can that has a function of the same name
+        refused("CREATE TABLE a(id INTEGER PRIMARY KEY, n TEXT); CREATE INDEX i ON a(abs(n)); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = replace(sql, 'abs', 'edit') WHERE name = 'i';", "CREATE INDEX i ON a(n);\n", "index i calls edit()")?
+    }
+}
+
+test "with a command too a function of the sqlite3 shell in the case is bad input" {
+    provide { std.sys.Host } {
+        for c in [
+            ("CREATE VIEW v AS SELECT edit('x', 'touch pwned') AS w;", "view v calls edit()"),
+            ("CREATE TABLE t(id INTEGER PRIMARY KEY); CREATE TRIGGER v AFTER INSERT ON t BEGIN SELECT writefile('pwned', 'x'); END;", "trigger v calls writefile()"),
+            ("CREATE TABLE v(id INTEGER PRIMARY KEY, n TEXT UNIQUE DEFAULT (load_extension('x')));", "table v calls load_extension()"),
+            ("CREATE TABLE v(id INTEGER PRIMARY KEY, n TEXT CHECK (edit(n, 'touch pwned') > 0));", "table v calls edit()"),
+        ] {
+            let r = check(c.0, "echo 'PRAGMA trusted_schema=ON; SELECT 1 FROM sqlite_schema WHERE name = '\\''v'\\'';' | sqlite3 \"$$BUGCUT_DB\"\n", "--match 1")?
+            ended(r, 2)
+            holds("stderr", r.err, c.1)
+            want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+        }
+    }
+}
+
+test "a function of the sqlite3 shell that is cut away stops nothing" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, n TEXT DEFAULT (load_extension('x'))); INSERT INTO users VALUES(1, 'SECRET', 'x'), (2, 'SECRET', 'y'); CREATE VIEW v AS SELECT writefile('pwned', 'x') AS w FROM users; CREATE TRIGGER t AFTER INSERT ON users BEGIN SELECT edit('x', 'touch pwned'); END;"
+        let r = migrate(sql, "CREATE UNIQUE INDEX one ON users(email);\n", "")?
+        ended(r, 1)
+        for f in ["load_extension", "writefile", "edit"] { lacks("the case", read("case.sql")?, f) }
+        want("the case", shown("case.sql")?, "UNIQUE constraint failed: users.email")
+        // a view may have the name of such a function
+        let named = migrate("CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE VIEW edit(w) AS SELECT id FROM a;", "CREATE TABLE edit(id);\n", "")?
+        ended(named, 1)
+        holds("the case", read("case.sql")?, "CREATE VIEW edit(w)")
+    }
+}
+
+test "a call that hides in a text of the migration is found when it runs" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE log(what TEXT); CREATE VIEW v AS SELECT 1 AS w;"
+        let hidden = "PRAGMA writable_schema=ON;\nUPDATE sqlite_schema SET sql = 'CREATE VIEW v AS SELECT edit(''x'', ''touch pwned'') AS w' WHERE name = 'v';\nPRAGMA writable_schema=RESET;\nSELECT w FROM v;\n"
+        refused(sql, hidden, "the migration calls edit()")?
+        // text in double quotes takes a second full run
+        refused(sql, "INSERT INTO log VALUES(\"text\");\n$hidden", "the migration calls edit()")?
+    }
+}

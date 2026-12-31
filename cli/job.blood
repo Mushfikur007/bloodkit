@@ -45,7 +45,7 @@ fn read_migration(path: str, ask: Ask, mut mode: Mode) -> Vec<Step> needs { Mach
         // The sqlite3 shell would run such a line itself, also when somebody loads the case.
         if s.sql.starts_with(".") || s.sql.starts_with("#") { fail End { code: 2, why: "$path holds a command of the sqlite3 shell, which is no SQL: ${one_line(s.sql.split("\n")[0])}" } }
         let call = shell_call(s)
-        if !call.is_empty() { fail shell_end(call) }
+        if !call.is_empty() { fail shell_end("the migration", call) }
         if first == "attach" { fail End { code: 2, why: "the migration opens another database with ATTACH, which could change it: ${one_line(s.sql)}" } }
         if first == "vacuum" && s.words.contains("into") { fail End { code: 2, why: "the migration writes the data to another file with VACUUM INTO: ${one_line(s.sql)}" } }
         if mode.one && one_of("begin commit end rollback", first) { fail End { code: 2, why: "the migration manages its own transaction (${one_line(s.sql)}). If its tool runs it that way, use --no-transaction" } }
@@ -67,7 +67,19 @@ fn schema_names_only(base: sqlite.Db) -> bool needs { sqlite.Lib } {
     works
 }
 
-fn shell_end(f: str) -> End { End { code: 2, why: "the migration calls $f(), which belongs to the sqlite3 shell. Whoever loads the case would run it" } }
+fn shell_end(who: str, f: str) -> End { End { code: 2, why: "$who calls $f(), which belongs to the sqlite3 shell. Whoever loads the case could run it" } }
+
+/// No table, view, trigger or index of this database may call a function of the sqlite3 shell.
+fn no_shell_calls(db: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error } {
+    let all = tables(db)?.map { t => ("table ${t.name}", t.sql.clone()) }
+    all.append_move(pieces(db)?.map { p => (p.name.clone(), p.sql.clone()) })
+    for a in all { let f = shell_call(step_of(0, a.1)); if !f.is_empty() { fail shell_end(a.0, f) } }
+}
+
+/// SQLite looked for one of these functions and has none. If no words of the schema call it, the migration does, hidden in a text.
+fn missed(message: str, base: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error } {
+    for f in ["edit", "writefile", "load_extension"] { if message.lower() == "no such function: $f" { no_shell_calls(base)?; fail shell_end("the migration", f) } }
+}
 
 fn unclear(why: str) -> End { End { code: 3, why: "Inconclusive: ${flat(why)}" } }
 
@@ -120,7 +132,6 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
         if is_jammed(full.error) { run.stuck = true; check_stop(run)? }
         if full.error == "database disk image is malformed" { let bad = damage(base)?; if !bad.is_empty() { fail End { code: 2, why: trouble(ask.db, bad, 11) } } }
         if full.error == OPEN { fail End { code: 2, why: "$OPEN, so nothing that it does would stay" } }
-        for f in ["edit", "writefile", "load_extension"] { if full.error == "no such function: $f" { fail shell_end(f) } }
         if mode.names_only && full.error.contains("no such column") {
             // Does the migration count on double-quoted text? Then a missing name is no error to the user's SQLite.
             let loose = mode.clone()
@@ -128,6 +139,7 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
             let (again, after) = full_run(base, steps, loose, .Tables, run)?
             if again.error != full.error || again.at != full.at { full = again; changed = after; mode = loose }
         }
+        missed(full.error, base)?
         // Following the links costs more, so only a run that lost nothing else does it.
         if ask.command is .None && full.losses.len() == 0 && full.broken.len() > 0 { full = full_run(base, steps, mode, .Links, run)?.0 }
     }
@@ -138,6 +150,8 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
     progress("cutting")
     let (small, first) = start_small(base, ran, mut probe, mut story, mut run)?
     let left = cut_down(small, first, acted, probe, mut run)?
+    check_stop(run)?   // else a view that was still to be cut gets the blame
+    no_shell_calls(small)?
     let b = before(small)?
     sqlite.close(small)
     let kept = swap(mut b, left, probe, mut run)
@@ -316,7 +330,7 @@ fn start_small(base: sqlite.Db, steps: Vec<Step>, mut probe: Probe, mut story: S
         busy(run, base, 0)
         let made: Result<sqlite.Db, sqlite.Error> = try sample(base, "${run.room}/sample$k.db", k)
         let _ = idle(run)
-        let small = made?
+        let small = match move made { .Ok(db) => db, .Err(e) => { missed(e.message, base)?; fail e } }
         let found = shows_here(small, steps, probe, mut run)?
         let good = found is .Some(_)
         if found is .Some(left) { if search && left.len() > 0 {
