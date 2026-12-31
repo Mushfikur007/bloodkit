@@ -1,4 +1,4 @@
-/// What a migration does to a database: it fails, or a table loses rows.
+/// What a migration does to a database: it fails, a table loses rows, or rows lose their parent.
 namespace bugcut
 
 /// How the migration runs, and why.
@@ -19,6 +19,12 @@ pub struct Count { pub table: str, pub rows: u64 }
 /// A table with fewer rows than before. `at` is the statement after which it never recovered.
 pub struct Loss { pub table: str, pub before: u64, pub after: u64, pub at: u64 }
 
+/// A foreign key: who holds it, where it points, and how many rows find their parent.
+pub struct Link { pub child: str, pub own: str, pub parent: str, pub theirs: str, pub rows: u64, pub adrift: bool }
+
+/// A foreign key that lost parents: `after` is what is left of it.
+pub struct Broken { pub link: Link, pub before: u64, pub after: u64, pub adrift: bool, pub at: u64 }
+
 pub struct Outcome {
     /// The message when the migration fails, or "".
     pub error: str
@@ -26,6 +32,7 @@ pub struct Outcome {
     pub at: u64
     /// The one to chase comes first.
     pub losses: Vec<Loss>
+    pub broken: Vec<Broken>
     pub gone: Vec<str>
     pub seen: Seen
 }
@@ -67,6 +74,24 @@ pub fn columns(db: sqlite.Db, table: str) -> Vec<str> needs { sqlite.Lib } {
 }
 
 fn counts(db: sqlite.Db) -> Vec<Count> needs { sqlite.Lib } fails { sqlite.Error } { tables(db)?.map { t => Count { table: t.name.clone(), rows: count(db, t.name) } } }
+
+fn links(db: sqlite.Db) -> Vec<Link> needs { sqlite.Lib } fails { sqlite.Error } {
+    let out: Vec<Link> = []
+    for t in tables(db)? {
+        for k in keys(db, t.name)? {
+            let adrift = !has_table(db, k.parent)
+            let rows = if adrift { 0 } else { number(db, "SELECT count(*) FROM ${ident(t.name)} WHERE (${k.own}) IN (SELECT ${k.theirs} FROM ${ident(k.parent)})") ?? 0 }
+            out.push(Link { child: t.name.clone(), own: k.own.clone(), parent: k.parent.clone(), theirs: k.theirs.clone(), rows, adrift })
+        }
+    }
+    out
+}
+
+/// The same foreign key, wherever it points now.
+fn same_link(a: Link, b: Link) -> bool { alike(a.child, b.child) && alike(a.own, b.own) }
+
+/// How well a link is doing: one that points nowhere is worse than one that no row uses.
+fn score(l: Link) -> u64 { if l.adrift { 0 } else { l.rows + 1 } }
 
 /// SQLite's names ignore letter case.
 fn alike(a: str, b: str) -> bool { a.lower() == b.lower() }
@@ -122,21 +147,30 @@ fn migrate(db: sqlite.Db, steps: Vec<Step>, mode: Mode, mut seen: Seen, each: (S
 }
 
 /// What to count after every statement: that finds the one to blame, and costs one count each.
-pub enum Follow { Nothing, Everything, Only { table: str } }
+pub enum Follow { Nothing, Tables, Links, Table { name: str }, Link { link: Link } }
 
-/// Runs the migration on `db` and compares the tables before and after.
+/// Runs the migration on `db` and compares the database before and after.
 pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> Outcome needs { sqlite.Lib } fails { sqlite.Error } {
     let before = counts(db)?
+    let links_before = links(db)?
     let blame: Vec<u64> = before.map { _ => 0u64 }
+    let link_blame: Vec<u64> = links_before.map { _ => 0u64 }
     let seen = nothing_seen()
     let bad = migrate(db, steps, mode, mut seen) { s =>
         for i in 0..before.len() {
-            let wanted = match follow { .Nothing => false, .Everything => true, .Only { table } => table == before[i].table }
+            let wanted = match follow { .Tables => true, .Table { name } => name == before[i].table, .Nothing | .Links | .Link { .. } => false }
+            if wanted { blame[i] = if count(db, before[i].table) >= before[i].rows { 0 } else if blame[i] == 0 { s.n } else { blame[i] } }
+        }
+        let now: Vec<Link> = match follow { .Links | .Link { .. } => links(db) catch { sqlite.Error { .. } => [] }, .Nothing | .Tables | .Table { .. } => [] }
+        for i in 0..links_before.len() {
+            let l = links_before[i]
+            let wanted = match follow { .Links => true, .Link { link } => same_link(link, l), .Nothing | .Tables | .Table { .. } => false }
             if !wanted { continue }
-            if count(db, before[i].table) >= before[i].rows { blame[i] = 0 } else if blame[i] == 0 { blame[i] = s.n }
+            let fine = if (now.find_index { n => same_link(n, l) }) is .Some(k) { score(now[k]) >= score(l) } else { false }
+            link_blame[i] = if fine { 0 } else if link_blame[i] == 0 { s.n } else { link_blame[i] }
         }
     }?
-    if bad is .Some(b) { return Outcome { error: b.0.clone(), at: b.1, losses: [], gone: [], seen } }
+    if bad is .Some(b) { return Outcome { error: b.0.clone(), at: b.1, losses: [], broken: [], gone: [], seen } }
     let after = counts(db)?
     let losses: Vec<Loss> = []
     let gone: Vec<str> = []
@@ -147,16 +181,76 @@ pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> 
             .None => gone.push(b.table.clone())
         }
     }
+    let broken: Vec<Broken> = []
+    let links_after = links(db)?
+    for i in 0..links_before.len() {
+        let l = links_before[i]
+        if (links_after.find_index { a => same_link(a, l) }) is .Some(k) {
+            let now = links_after[k].clone()
+            let lost_rows = if (losses.find_index { x => alike(x.table, l.child) }) is .Some(x) { losses[x].before - losses[x].after } else { 0 }
+            // Links that went together with their rows are lost rows, not lost links.
+            if (now.adrift && !l.adrift) || l.rows > now.rows + lost_rows { broken.push(Broken { before: l.rows, after: now.rows, adrift: now.adrift, at: link_blame[i], link: now }) }
+        }
+    }
     // The one to chase comes first: the earliest statement that did damage.
     for i in 1..losses.len() { if losses[i].at < losses[0].at { let first = losses[i].clone(); losses[i] = losses[0].clone(); losses[0] = first } }
-    Outcome { error: "", at: 0, losses, gone, seen }
+    for i in 1..broken.len() { if broken[i].at < broken[0].at { let first = broken[i].clone(); broken[i] = broken[0].clone(); broken[0] = first } }
+    Outcome { error: "", at: 0, losses, broken, gone, seen }
 }
 
-/// The same problem: the same statement fails the same way or empties the same table, and every other table that is
-/// left ends the way it did in the full run.
+/// The same problem: the same statement fails the same way or damages the same table or link, and every other table that
+/// is left ends the way it did in the full run.
 pub fn same(want: Outcome, got: Outcome) -> bool {
     if !want.error.is_empty() || !got.error.is_empty() { return want.error == got.error && want.at == got.at }
-    got.losses.any { l => l.table == want.losses[0].table && l.at == want.losses[0].at }
-        && got.losses.all { l => want.losses.any { w => w.table == l.table } }
+    let shown = if want.losses.len() > 0 { got.losses.any { l => l.table == want.losses[0].table && l.at == want.losses[0].at } } else { got.broken.any { b => same_link(b.link, want.broken[0].link) && b.adrift == want.broken[0].adrift && b.at == want.broken[0].at } }
+    shown && got.losses.all { l => want.losses.any { w => w.table == l.table } }
+        && got.broken.all { b => want.broken.any { w => same_link(w.link, b.link) } }
         && got.gone.all { g => want.gone.contains(g) }
+}
+
+/// What the migration changed without damage. Each entry is ready for the report.
+pub struct Changes { pub gone: Vec<str>, pub fresh: Vec<str>, pub values: Vec<str> }
+
+pub fn nothing_changed() -> Changes { Changes { gone: [], fresh: [], values: [] } }
+
+/// Compares the original's copy in the file `old` with the migrated `db`. `losses` are tables that count as damaged already.
+pub fn changes(db: sqlite.Db, old: str, losses: Vec<Loss>) -> Changes needs { sqlite.Lib } fails { sqlite.Error } {
+    let out = Changes { gone: [], fresh: [], values: [] }
+    sqlite.let_attach(db, true)
+    let _ = sqlite.query(db, "ATTACH ${text(old)} AS old")?
+    let olds = sqlite.query(db, "SELECT s.name FROM old.sqlite_schema s JOIN pragma_table_list l ON l.schema='old' AND l.name=s.name WHERE s.type='table' AND l.type IN ('table','virtual') AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY s.rowid")?.map { r => r[0].clone() }
+    let news = tables(db)?
+    let uncompared: Vec<str> = []
+    let columns_gone: Vec<str> = []
+    let columns_fresh: Vec<str> = []
+    for t in olds {
+        let rows = number(db, "SELECT count(*) FROM old.${ident(t)}") ?? 0
+        let now: Option<u64> = news.find_index { n => alike(n.name, t) }
+        if now is .None { out.gone.push("table $t (${counted(rows, "row")})"); continue }
+        if now is .Some(k) { if news[k].is_virtual { continue } }
+        // Every column of both, with its place in the primary key.
+        let was = sqlite.query(db, "SELECT name, pk FROM pragma_table_xinfo(${text(t)}, 'old') ORDER BY cid")?
+        let is = sqlite.query(db, "SELECT name FROM pragma_table_xinfo(${text(t)}, 'main') ORDER BY cid")?
+        for c in was { if !(is.any { n => alike(n[0], c[0]) }) { columns_gone.push("column $t.${c[0]}") } }
+        for c in is { if !(was.any { o => alike(o[0], c[0]) }) { columns_fresh.push("column $t.${c[0]}") } }
+        let key = was.filter { c => c[1] != "0" }.map { c => c[0].clone() }
+        if key.len() == 0 || !(key.all { k => is.any { n => alike(n[0], k) } }) { uncompared.push("$t isn't compared, because it has no primary key"); continue }
+        // A plus in front takes the column's type away: '01234' and 1234 are different values.
+        let shared = was.filter { c => c[1] == "0" && (is.any { n => alike(n[0], c[0]) }) }.map { c => c[0].clone() }
+        let sums = shared.map { c => ", coalesce(sum(+n.${ident(c)} IS NOT +o.${ident(c)} COLLATE BINARY), 0)" }
+        let on = std.text.join(key.map { k => "n.${ident(k)} = o.${ident(k)}" }, " AND ")
+        let r = sqlite.query(db, "SELECT count(*)${std.text.join(sums, "")} FROM old.${ident(t)} o JOIN main.${ident(t)} n ON $on")?[0].clone()
+        for i in 0..shared.len() { let n = std.num.parse_u64(r[i + 1]) ?? 0; if n > 0 { out.values.push("$t.${shared[i]} (${counted(n, "row")})") } }
+        let met = std.num.parse_u64(r[0]) ?? 0
+        if met < rows && !(losses.any { l => alike(l.table, t) }) { out.values.push("$t: ${counted(rows - met, "row")} whose key is gone") }
+    }
+    for n in news { if !(olds.any { o => alike(o, n.name) }) { out.fresh.push("table ${n.name} (${counted(count(db, n.name), "row")})") } }
+    out.gone.append_move(columns_gone)
+    out.fresh.append_move(columns_fresh)
+    let _ = sqlite.query(db, "DETACH old")?
+    // One line for the values, then one for each table that can't be compared.
+    let lines: Vec<str> = [listed(out.values)]
+    lines.append_move(uncompared)
+    out.values = lines
+    out
 }

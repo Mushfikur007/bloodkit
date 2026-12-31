@@ -13,14 +13,41 @@ pub struct Story {
     pub also: Vec<str>
     /// How the command ends before the migration, when that is an error.
     pub before: str
-    /// The table that lost rows, or "".
-    pub lost: str
+    pub silent: Silent
+}
+
+/// Damage that SQLite says nothing about, so the case ends with a statement that shows it, but only while it is there.
+pub enum Silent { No, Rows { table: str }, Links { link: Link }, Adrift { link: Link } }
+
+/// "person(team_id)"
+pub fn holder(l: Link) -> str { "${l.child}(${l.own.replace("\"", "")})" }
+
+/// The closing statement. The numbers in it are those of the case before its migration.
+pub fn closing(b: Before, silent: Silent) -> str needs { sqlite.Lib } fails { sqlite.Error } {
+    match silent {
+        .No => ""
+        .Rows { table } => {
+            let rows = b.grids.fold(0u64) { n, g => if g.table == table { g.rows.len() } else { n } }
+            "SELECT count(*) || ${text(" of $rows $table left")} FROM ${ident(table)};"
+        }
+        .Links { link } => {
+            let db = sqlite.open(":memory:")?
+            let _ = sqlite.query(db, sql_of(b))?
+            let rows = links(db)?.fold(0u64) { n, l => if same_link(l, link) { l.rows } else { n } }
+            sqlite.close(db)
+            "SELECT count(*) || ${text(" of $rows links from ${holder(link)} to ${link.parent} left")} FROM ${ident(link.child)} WHERE (${link.own}) IN (SELECT ${link.theirs} FROM ${ident(link.parent)});"
+        }
+        // An INSERT would also fail for other reasons, such as a NOT NULL column. So the schema has to say it.
+        .Adrift { link } => "SELECT ${text("${holder(link)} points at ")} || \"table\" || ', which is gone' FROM pragma_foreign_key_list(${text(link.child)}) WHERE \"from\" = ${text(link.own.split("\", \"")[0].replace("\"", ""))} AND lower(\"table\") NOT IN (SELECT lower(name) FROM sqlite_master WHERE type = 'table');"
+    }
 }
 
 /// Everything that a finished run knows.
 pub struct Found {
     pub story: Story
     pub has_migration: bool
+    pub changes: Changes
+    pub closing: str
     pub mode: Mode
     pub size_before: (u64, u64, u64)
     pub before: Before
@@ -39,11 +66,7 @@ pub fn case_text(f: Found) -> str needs { sqlite.Lib } {
         out.push("-- the migration\nPRAGMA legacy_alter_table=OFF;\nPRAGMA foreign_keys=${if f.mode.foreign_keys { "ON" } else { "OFF" }};\n")
         out.push(if f.mode.one { "BEGIN;\n$body\nCOMMIT;\n" } else { "$body\n" })
     }
-    // Lost rows are silent in SQLite.
-    if !f.story.lost.is_empty() {
-        let rows = f.before.grids.fold(0u64) { n, g => if g.table == f.story.lost { g.rows.len() } else { n } }
-        out.push("-- what it shows\nSELECT count(*) || ${text(" of $rows ${f.story.lost} left")} FROM ${ident(f.story.lost)};\n")
-    }
+    if !f.closing.is_empty() { out.push("-- what it shows\n${f.closing}\n") }
     out
 }
 

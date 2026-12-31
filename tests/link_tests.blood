@@ -1,0 +1,61 @@
+/// Lost links: rows that lose their parent, and foreign keys whose parent table is gone.
+namespace bugcut_tests
+
+fn teams() -> str { "CREATE TABLE team(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE person(id INTEGER PRIMARY KEY, team_id INTEGER REFERENCES team(id) ON DELETE SET NULL, name TEXT); CREATE TABLE junk(id INTEGER PRIMARY KEY); ${upto(50)} INSERT INTO team SELECT i, 'SECRET' || i FROM n; ${upto(4000)} INSERT INTO person SELECT i, 1 + i % 50, 'SECRET' || i FROM n; ${upto(300)} INSERT INTO junk SELECT i FROM n;" }
+const TEAM_AGAIN: str = "CREATE TABLE team_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO team_new SELECT * FROM team;\nDROP TABLE team;\nALTER TABLE team_new RENAME TO team;\n"
+
+test "links that ON DELETE SET NULL emptied" {
+    provide { std.sys.Host } {
+        let r = migrate(teams(), "ALTER TABLE junk ADD COLUMN x TEXT;\n$TEAM_AGAIN", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration breaks links from person(team_id) to team (4,000 before, 0 after)")
+        want("where", line(r, "Where"), "statement 4, DROP TABLE team")
+        want("size", size(r), "2/2/4")
+        want("the case", shown("case.sql")?, "0 of 1 links from person(team_id) to team left")
+        want("without the migration", shown_without_migration("case.sql")?, "1 of 1 links from person(team_id) to team left")
+        holds("header", read("case.sql")?, "-- The migration breaks links from person(team_id) to team.\n")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
+test "a parent table that is gone is shown only while it is gone" {
+    provide { std.sys.Host } {
+        // the INSERT of the app would fail on NOT NULL as well, so it could not show the problem
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE invoice(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL); CREATE TABLE odd(id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE even(id INTEGER PRIMARY KEY, a TEXT REFERENCES odd(a)); INSERT INTO users VALUES(1, 'SECRET');"
+        let r = migrate(sql, "CREATE INDEX i ON invoice(amount);\nDROP TABLE users;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration leaves invoice(user_id) pointing at users, which is gone")
+        want("where", line(r, "Where"), "statement 2, DROP TABLE users")
+        want("size", size(r), "2/0/1")
+        want("the case", shown("case.sql")?, "invoice(user_id) points at users, which is gone")
+        want("without the migration", shown_without_migration("case.sql")?, "")
+    }
+}
+
+test "a rebuild that renames the old table away leaves its children pointing there" {
+    provide { std.sys.Host } {
+        let r = migrate(teams(), "ALTER TABLE team RENAME TO team_old;\nCREATE TABLE team(id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO team SELECT * FROM team_old;\nDROP TABLE team_old;\n", "--foreign-keys off")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration leaves person(team_id) pointing at team_old, which is gone")
+        want("the case", shown("case.sql")?, "person(team_id) points at team_old, which is gone")
+        want("without the migration", shown_without_migration("case.sql")?, "")
+    }
+}
+
+test "links that go together with their rows are lost rows" {
+    provide { std.sys.Host } {
+        let r = migrate(teams(), "DELETE FROM person WHERE id > 10;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration deletes rows from person (4,000 before, 10 after)")
+        want("also", line(r, "Also"), "(no line Also)")
+    }
+}
+
+test "lost rows come before lost links, and the report names both" {
+    provide { std.sys.Host } {
+        let r = migrate(teams(), "${TEAM_AGAIN}DELETE FROM junk;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration deletes rows from junk (300 before, 0 after)")
+        want("also", line(r, "Also"), "links from person(team_id) to team (4,000 before, 0 after)")
+    }
+}

@@ -39,7 +39,7 @@ fn shows(steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine }
     match probe {
         .Damage { want, mode } => {
             let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { .. } => return false }
-            let follow: Follow = if want.losses.len() == 0 { .Nothing } else { .Only { table: want.losses[0].table.clone() } }
+            let follow: Follow = if !want.error.is_empty() { .Nothing } else if want.losses.len() > 0 { .Table { name: want.losses[0].table.clone() } } else { .Link { link: want.broken[0].link.clone() } }
             busy(run, db, run.limit)
             let bad = try {
                 let got = rehearse(db, steps, mode, follow)?

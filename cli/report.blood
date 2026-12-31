@@ -39,12 +39,21 @@ fn sqlite_line(m: Mode) -> str needs { sqlite.Lib } {
     "${sqlite.version()}, legacy_alter_table off, unknown double-quoted names are ${if m.names_only { "errors" } else { "read as text, so the case doesn't run on every build" }}"
 }
 
+/// A migration that failed has nothing to compare, and then these lines are left out.
+fn changed(mut out: str, c: Changes) {
+    if c.values.len() == 0 { return }
+    entry(mut out, "Gone", [listed(c.gone)])
+    entry(mut out, "New", [listed(c.fresh)])
+    entry(mut out, "Changed values", c.values)
+}
+
 pub fn report(f: Found, run: Run, ms: u64, path: str) -> str needs { sqlite.Lib } {
     let out = ""
     entry(mut out, "Problem", f.story.problem)
     if f.has_migration {
         entry(mut out, "Where", [f.story.blame.clone()])
         if f.story.also.len() > 0 { entry(mut out, "Also", f.story.also) }
+        changed(mut out, f.changes)
         entry(mut out, "Mode", mode_lines(f.mode))
     }
     if !f.story.before.is_empty() { entry(mut out, "Before", ["your command ${f.story.before} there, so it may not be able to read the old schema"]) }
@@ -72,8 +81,9 @@ fn kept_numbers(stamp: str) -> (str, str) {
     (version, id)
 }
 
-pub fn all_well(m: Mode) -> str needs { sqlite.Lib } {
+pub fn all_well(m: Mode, c: Changes) -> str needs { sqlite.Lib } {
     let out = "No damage found\n"
+    changed(mut out, c)
     entry(mut out, "Mode", mode_lines(m))
     entry(mut out, "SQLite", [sqlite_line(m)])
     out

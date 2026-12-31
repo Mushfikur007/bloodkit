@@ -66,10 +66,14 @@ fn unclear(why: str) -> End { End { code: 3, why: "Inconclusive: $why" } }
 fn check_stop(run: Run) fails { End } { if stopped(run) { fail End { code: 3, why: "stopped" } } }
 
 /// Runs the migration once on a full copy. Nothing limits its time.
-fn full_run(base: sqlite.Db, steps: Vec<Step>, mode: Mode, run: Run) -> Outcome needs { Machine } fails { sqlite.Error, std.sys.IoError, End } {
+fn full_run(base: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow, run: Run) -> (Outcome, Changes) needs { Machine } fails { sqlite.Error, std.sys.IoError, End } {
     let db = clone_of(base, "${run.room}/work.db")?
     busy(run, db, 0)
-    let got: Result<Outcome, sqlite.Error> = try rehearse(db, steps, mode, .Everything)
+    let got: Result<(Outcome, Changes), sqlite.Error> = try {
+        let o = rehearse(db, steps, mode, follow)?
+        let c = if o.error.is_empty() { changes(db, "${run.room}/base.db", o.losses)? } else { nothing_changed() }
+        (o, c)
+    }
     let _ = idle(run)
     sqlite.close(db)
     check_stop(run)?
@@ -90,23 +94,28 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
     let all = tables(base)?
     let size_before = (all.len(), all.fold(0u64) { n, t => n + count(base, t.name) }, steps.len())
     run.limit = (ask.timeout ?? 60) * SECOND
-    let full: Outcome = Outcome { error: "", at: 0, losses: [], gone: [], seen: nothing_seen() }
+    let full: Outcome = Outcome { error: "", at: 0, losses: [], broken: [], gone: [], seen: nothing_seen() }
+    let changed = nothing_changed()
     if ask.migration is .Some(_) {
         progress("running the migration on the full copy")
         let clock = std.perf.now_ns()
-        full = full_run(base, steps, mode, run)?
+        let (first, then) = full_run(base, steps, mode, .Tables, run)?
+        full = first
+        changed = then
         if ask.timeout is .None { run.limit = std.num.max(run.limit, 2 * (std.perf.now_ns() - clock)) }
         if full.error == "database disk image is malformed" { fail End { code: 2, why: trouble(ask.db, full.error, 11) } }
         if mode.names_only && full.error.contains("no such column") {
             // Does the migration count on double-quoted text? Then a missing name is no error to the user's SQLite.
             let loose = mode.clone()
             loose.names_only = false
-            let again = full_run(base, steps, loose, run)?
-            if again.error != full.error || again.at != full.at { full = again; mode = loose }
+            let (again, after) = full_run(base, steps, loose, .Tables, run)?
+            if again.error != full.error || again.at != full.at { full = again; changed = after; mode = loose }
         }
+        // Following the links costs more, so only a run that lost nothing else does it.
+        if ask.command is .None && full.losses.len() == 0 && full.broken.len() > 0 { full = full_run(base, steps, mode, .Links, run)?.0 }
     }
     let lead = if ask.command is .Some(command) { ask_the_user(base, command, ask.migration is .Some(_), steps, full, mode, mut run)? } else { blame_the_migration(steps, full, mode) }
-    let Lead { probe, acted, names, mode: how, story } = move match move lead { .Some(l) => l, .None => return Answer { code: 0, out: if ask.command is .Some(c) { "No problem found: your command didn't print \"${c.text}\" in any of 3 runs\n" } else { all_well(mode) }, err: "" } }
+    let Lead { probe, acted, names, mode: how, story } = move match move lead { .Some(l) => l, .None => return Answer { code: 0, out: if ask.command is .Some(c) { "No problem found: your command didn't print \"${c.text}\" in any of 3 runs\n" } else { all_well(mode, changed) }, err: "" } }
     progress("cutting")
     let small = start_small(base, steps, mut probe, mut story, mut run)?
     let left = cut_down(small, steps, acted, probe, mut run)?
@@ -116,7 +125,8 @@ fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails
     check_stop(run)?
     for _ in 0..3 { if !text_shows(b, left, probe, mut run) { check_stop(run)?; fail unclear("the problem doesn't show in a new database that is made from the case") } }
     let in_sql = listed_values(b, left, names)
-    let found = Found { story, has_migration: ask.migration is .Some(_), mode: how, size_before, before: b, steps: left, kept, in_sql }
+    let last = closing(b, story.silent)?
+    let found = Found { story, has_migration: ask.migration is .Some(_), changes: changed, closing: last, mode: how, size_before, before: b, steps: left, kept, in_sql }
     // Looked at again: something may have been put there meanwhile.
     keep_foreign_files(ask.out)?
     std.sys.write_text(ask.out, case_text(found))?
@@ -131,7 +141,7 @@ fn at_step(steps: Vec<Step>, n: u64) -> str { if n == 0 { "COMMIT" } else { "sta
 
 /// `--migration` alone: the damage that the full run did, or none.
 fn blame_the_migration(steps: Vec<Step>, full: Outcome, mode: Mode) -> Option<Lead> {
-    let story = Story { problem: [], headline: "The migration fails.", blame: "", also: [], before: "", lost: "" }
+    let story = Story { problem: [], headline: "The migration fails.", blame: "", also: [], before: "", silent: .No }
     // Only what ran before the problem can be a repair of it.
     let end: u64 = 0
     if !full.error.is_empty() {
@@ -144,10 +154,23 @@ fn blame_the_migration(steps: Vec<Step>, full: Outcome, mode: Mode) -> Option<Le
         story.headline = "The migration deletes rows from ${loss.table}."
         story.blame = at_step(steps, loss.at)
         story.also = full.losses.slice(1, full.losses.len()).map { l => "${l.table} (${grouped(l.before)} before, ${grouped(l.after)} after)" }
-        story.lost = loss.table.clone()
+        story.also.append_move(full.broken.map { b => link_harm(b) })
+        story.silent = .Rows { table: loss.table.clone() }
         end = loss.at
+    } else if full.broken.len() > 0 {
+        let b = full.broken[0].clone()
+        story.problem = [if b.adrift { "the migration leaves ${holder(b.link)} pointing at ${b.link.parent}, which is gone" } else { "the migration breaks ${link_harm(b)}" }]
+        story.headline = if b.adrift { "The migration leaves ${holder(b.link)} pointing at ${b.link.parent}, which is gone." } else { "The migration breaks links from ${holder(b.link)} to ${b.link.parent}." }
+        story.blame = at_step(steps, b.at)
+        story.also = full.broken.slice(1, full.broken.len()).map { o => link_harm(o) }
+        story.silent = if b.adrift { .Adrift { link: b.link.clone() } } else { .Links { link: b.link.clone() } }
+        end = b.at
     } else { return .None }
     .Some(Lead { probe: .Damage { want: full.clone(), mode: mode.clone() }, acted: full.seen.acted.filter { n => n < end }, names: full.seen.names.clone(), mode: mode.clone(), story })
+}
+
+fn link_harm(b: Broken) -> str {
+    if b.adrift { "${holder(b.link)} points at ${b.link.parent}, which is gone" } else { "links from ${holder(b.link)} to ${b.link.parent} (${grouped(b.before)} before, ${grouped(b.after)} after)" }
 }
 
 /// `--check`: runs the command on full copies. `.None` when the text never shows.
@@ -175,7 +198,7 @@ fn ask_the_user(base: sqlite.Db, command: Command, with_migration: bool, steps: 
         if ask(command, mut run) is .Shown { end } { if end == ends[0] { fail unclear("it also shows on an empty database, so this data is not the cause") } }
     }
     run.late = 0   // none of these runs was a try
-    let story = Story { problem: ["your command prints \"${command.text}\" and ${ending(ends[0])}"], headline: "A command showed the problem. It isn't part of this file.", blame: "", also: [], before: "", lost: "" }
+    let story = Story { problem: ["your command prints \"${command.text}\" and ${ending(ends[0])}"], headline: "A command showed the problem. It isn't part of this file.", blame: "", also: [], before: "", silent: .No }
     if guard is .Some(g) { if !(g.end is .Code { code: 0 }) { story.before = ending(g.end) } }
     .Some(Lead { probe: .Command { command: command.clone(), end: ends[0], mode: mode.clone(), full: seen.clone(), guard }, acted: seen.acted.clone(), names: seen.names.clone(), mode: mode.clone(), story })
 }

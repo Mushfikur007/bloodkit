@@ -19,6 +19,9 @@ test "the whole report for deleted rows" {
                    If that is intended, describe the bug with --check instead
 Where:             statement 4, DROP TABLE users
 Also:              order_items (10,000 before, 0 after)
+Gone:              none
+New:               column products.sku
+Changed values:    none
 Mode:              one transaction (the default), foreign keys on
                    PRAGMA foreign_keys=OFF in the file has no effect there
 SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
