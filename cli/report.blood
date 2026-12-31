@@ -41,14 +41,18 @@ fn sqlite_line(m: Mode) -> str needs { sqlite.Lib } {
 
 pub fn report(f: Found, run: Run, ms: u64, path: str) -> str needs { sqlite.Lib } {
     let out = ""
-    entry(mut out, "Problem", f.problem)
-    if !f.blame.is_empty() { entry(mut out, "Where", [f.blame.clone()]) }
-    if f.also.len() > 0 { entry(mut out, "Also", f.also) }
-    entry(mut out, "Mode", mode_lines(f.mode))
+    entry(mut out, "Problem", f.story.problem)
+    if f.has_migration {
+        entry(mut out, "Where", [f.story.blame.clone()])
+        if f.story.also.len() > 0 { entry(mut out, "Also", f.story.also) }
+        entry(mut out, "Mode", mode_lines(f.mode))
+    }
+    if !f.story.before.is_empty() { entry(mut out, "Before", ["your command ${f.story.before} there, so it may not be able to read the old schema"]) }
     entry(mut out, "SQLite", [sqlite_line(f.mode)])
     let (tables, rows, steps) = f.size_before
     let left = f.before.grids.fold(0u64) { n, g => n + g.rows.len() }
-    entry(mut out, "Cut", ["${counted(tables, "table")} to ${grouped(f.before.grids.len())}, ${counted(rows, "row")} to ${grouped(left)}, ${counted(steps, "statement")} to ${f.steps.len()} (${counted(run.tries, "try").replace("trys", "tries")}, ${seconds(ms)})"])
+    let statements = if f.has_migration { ", ${counted(steps, "statement")} to ${f.steps.len()}" } else { "" }
+    entry(mut out, "Cut", ["${counted(tables, "table")} to ${grouped(f.before.grids.len())}, ${counted(rows, "row")} to ${grouped(left)}$statements (${counted(run.tries, "try").replace("trys", "tries")}, ${seconds(ms)})"])
     entry(mut out, "Real values left", [listed(f.kept.real)])
     entry(mut out, "Same shape", [listed(f.kept.shape)])
     entry(mut out, "Values in SQL", if f.in_sql.len() == 0 { ["none"] } else { f.in_sql.clone() })

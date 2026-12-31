@@ -17,6 +17,10 @@ pub struct Run {
     pub tries: u64
     /// Tries that hit the limit.
     pub late: u64
+    /// The user's environment, for their command.
+    pub env: Vec<str>
+    /// Runs of the command so far.
+    pub asked: u64
 }
 
 pub fn nobody() -> sqlite.Db { sqlite.Db { raw: 0 } }

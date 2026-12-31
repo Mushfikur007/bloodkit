@@ -1,0 +1,201 @@
+/// `--migration` with `--check`: the bug has to be absent before the migration, and the same statement has to bring it.
+namespace bugcut_tests
+
+/// Runs both and checks what every such case has to do: say nothing before its migration and show the bug after it.
+fn both(sql: str, script: str, migration: str, bug: str, options: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    put("m.sql", migration)?
+    let r = check(sql, script, "--migration m.sql --match '$bug' $options")?
+    ended(r, 1)
+    let (before, after) = before_and_after(bug)?
+    if before.starts_with("shown") || !after.starts_with("shown") { std.test.fail_msg("before the migration: $before, after it: $after\n${r.out}") }
+    r
+}
+
+/// A check.sh that prints what this query gives.
+fn asks(query: str) -> str { "sqlite3 \"$$BUGCUT_DB\" \"$query\"\n" }
+
+test "leading zeros that a migration drops" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, zip TEXT); CREATE TABLE junk(id INTEGER PRIMARY KEY, x TEXT); ${upto(3000)} INSERT INTO people SELECT i, 'SECRET' || i, '0' || (1000 + i) FROM n; ${upto(3000)} INSERT INTO junk SELECT i, 'SECRET' FROM n;"
+        let r = both(sql, asks("SELECT 'zip lost its zero' FROM people WHERE typeof(zip) = 'integer' LIMIT 1"), "CREATE TABLE p2(id INTEGER PRIMARY KEY, name TEXT, zip INTEGER);\nINSERT INTO p2 SELECT id, name, zip FROM people;\nDROP TABLE people;\nALTER TABLE p2 RENAME TO people;\nCREATE INDEX i ON people(name);\nCREATE INDEX j ON junk(x);\n", "zip lost its zero", "")?
+        want("size", size(r), "1/1/4")
+        want("same shape", line(r, "Same shape"), "people.zip")
+        want("where", line(r, "Where"), "statements 3 to 4, DROP TABLE people to ALTER TABLE p2 RENAME TO people")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
+test "a cut does not make the bug by itself" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE orders(id INTEGER PRIMARY KEY, status TEXT); CREATE TABLE items(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), price INTEGER); ${upto(300)} INSERT INTO orders SELECT i, 'new' FROM n; ${upto(900)} INSERT INTO items SELECT i, 1 + i % 300, iif(i % 300 = 76, 0, i) FROM n;"
+        let r = both(sql, asks("SELECT 'order without items' FROM orders WHERE id NOT IN (SELECT order_id FROM items) LIMIT 1"), "CREATE INDEX i ON items(order_id);\nDELETE FROM items WHERE price = 0;\n", "order without items", "")?
+        want("where", line(r, "Where"), "statement 2, DELETE FROM items WHERE price = 0")
+        want("size", size(r), "2/2/1")
+    }
+}
+
+test "a made-up value does not make the bug by itself" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE orders(id INTEGER PRIMARY KEY, status TEXT, note TEXT); ${upto(300)} INSERT INTO orders SELECT i, iif(i = 200, 'paid', 'new'), 'SECRET' FROM n;"
+        let r = both(sql, asks("SELECT 'unknown status' FROM orders WHERE status NOT IN ('new', 'paid', 'sent') LIMIT 1"), "UPDATE orders SET status = 'payed' WHERE status = 'paid';\n", "unknown status", "")?
+        want("real values", line(r, "Real values left"), "orders.status")
+        holds("values in SQL", r.out, "'payed' in statement 1")
+    }
+}
+
+test "a bug that is there before the migration ends without an answer" {
+    provide { std.sys.Host } {
+        put("m.sql", "CREATE INDEX i ON orders(total);\n")?
+        let r = check("CREATE TABLE orders(id INTEGER PRIMARY KEY, total INTEGER); INSERT INTO orders VALUES(1, -5), (2, 3);", asks("SELECT 'negative total' FROM orders WHERE total < 0"), "--migration m.sql --match 'negative total'")?
+        ended(r, 3)
+        holds("report", r.out, "Already there: the bug shows before the migration too. Leave out --migration")
+        want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+    }
+}
+
+test "an error that quotes the text before the migration ends without an answer" {
+    provide { std.sys.Host } {
+        put("m.sql", "ALTER TABLE items RENAME TO order_lines;\n")?
+        let r = check("CREATE TABLE orders(id INTEGER PRIMARY KEY, total INTEGER); CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO orders VALUES(1, -5);", "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'negative total' FROM orders WHERE total < 0\"\nsqlite3 \"$$BUGCUT_DB\" 'SELECT count(*) FROM items'\n", "--migration m.sql --match 'negative total'")?
+        ended(r, 3)
+        holds("report", r.out, "An error message may be quoting it")
+    }
+}
+
+const PRICES: str = "CREATE TABLE price(id INTEGER PRIMARY KEY, amount TEXT); CREATE TABLE other(id INTEGER PRIMARY KEY, x TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO price SELECT i, iif(i = 77, '0.50', i || '.25') FROM n; INSERT INTO other VALUES(1, 'SECRET');"
+const CENTS: str = "ALTER TABLE price ADD COLUMN cents INTEGER;\nUPDATE price SET cents = CAST(amount AS INTEGER) * 100;\n"
+/// Before the migration it needs a number in every amount and stops at anything else.
+const NUMBERS: str = "if sqlite3 \"$$BUGCUT_DB\" 'SELECT cents FROM price LIMIT 1' > /dev/null 2>&1; then sqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price of zero' FROM price WHERE cents = 0 LIMIT 1\"\nelse for a in $$(sqlite3 \"$$BUGCUT_DB\" 'SELECT amount FROM price'); do case $$a in *[!0-9.]*) echo \"no number: $$a\" >&2; exit 9;; esac; done; echo all fine; fi\n"
+
+test "a made-up value that crashes the command before the migration does not count" {
+    provide { std.sys.Host } {
+        let r = both(PRICES, NUMBERS, CENTS, "a price of zero", "")?
+        want("size", size(r), "1/1/2")
+        want("same shape", line(r, "Same shape"), "price.amount")
+        want("before and after", "${before_and_after("a price of zero")?}", "${("not shown, exit code 0", "shown, exit code 0")}")
+    }
+}
+
+test "a crash behind a pipe or in front of another command does not count either" {
+    provide { std.sys.Host } {
+        for wrap in ["sh real.sh | head -5\n", "sh real.sh\necho checked\n"] {
+            put("real.sh", NUMBERS)?
+            let r = both(PRICES, wrap, CENTS, "a price of zero", "")?
+            want("same shape with: $wrap", line(r, "Same shape"), "price.amount")
+        }
+    }
+}
+
+test "a cut that crashes the command before the migration does not count" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE settings(value TEXT); INSERT INTO settings VALUES('EUR'); CREATE TABLE price(id INTEGER PRIMARY KEY, amount INTEGER); ${upto(400)} INSERT INTO price SELECT i, iif(i = 77, 5, i * 100) FROM n;"
+        let script = "if ! sqlite3 \"$$BUGCUT_DB\" 'SELECT currency FROM price LIMIT 1' > /dev/null 2>&1; then [ \"$$(sqlite3 \"$$BUGCUT_DB\" 'SELECT count(*) FROM settings')\" = 1 ] || exit 9; fi\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price of zero' FROM price WHERE amount = 0 LIMIT 1\"\n"
+        let r = both(sql, script, "ALTER TABLE price ADD COLUMN currency TEXT;\nUPDATE price SET currency = (SELECT value FROM settings), amount = amount / 100;\nDROP TABLE settings;\n", "a price of zero", "")?
+        want("size", size(r), "2/2/2")
+        want("before", before_and_after("a price of zero")?.0, "not shown, exit code 0")
+    }
+}
+
+test "a command that cannot read the old schema is said to do so" {
+    provide { std.sys.Host } {
+        let r = both(PRICES, "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price ' || 'of zero' FROM price WHERE cents = 0 LIMIT 1\"\n", CENTS, "a price of zero", "")?
+        want("before", line(r, "Before"), "your command ends with exit code 1 there, so it may not be able to read the old schema")
+    }
+}
+
+test "runs before the migration that end differently give no answer" {
+    provide { std.sys.Host } {
+        put("n", "0")?
+        put("m.sql", CENTS)?
+        let r = check(PRICES, "if sqlite3 \"$$BUGCUT_DB\" 'SELECT cents FROM price LIMIT 1' > /dev/null 2>&1; then echo a price of zero; else n=$$(( $$(cat n) + 1 )); echo $$n > n; exit $$(( n % 2 )); fi\n", "--migration m.sql --match 'a price of zero'")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive: 3 runs before the migration did not agree")
+    }
+}
+
+test "an UPDATE that repairs most rows stays" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE orders(id INTEGER PRIMARY KEY, total INTEGER); ${upto(1000)} INSERT INTO orders SELECT i, iif(i = 777, NULL, i) FROM n;"
+        let r = both(sql, asks("SELECT 'order without ' || 'cents' FROM orders WHERE cents IS NULL LIMIT 1"), "ALTER TABLE orders ADD COLUMN cents INTEGER;\nUPDATE orders SET cents = total * 100;\n", "order without cents", "2> /dev/null")?
+        want("size", size(r), "1/1/2")
+        holds("the case", read("case.sql")?, "VALUES (1, NULL)")
+    }
+}
+
+// ---- The same statement has to bring the bug. In each file a cut could blame another one.
+
+const SHOP: str = "CREATE TABLE teams(id INTEGER PRIMARY KEY); CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO orders SELECT i, 1 + i % 100, 1 + i % 10 FROM n; INSERT INTO users SELECT id, ' SECRET' || id FROM orders WHERE id <= 100; INSERT INTO teams SELECT id FROM orders WHERE id <= 10;"
+const TRAP: str = "CREATE TRIGGER touched AFTER UPDATE ON users BEGIN DELETE FROM orders WHERE user_id = new.id; END;\n"
+const ORDERS: str = "CREATE TABLE orders_new(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE);\nINSERT INTO orders_new SELECT id, user_id, team_id FROM orders;\nDROP TABLE orders;\nALTER TABLE orders_new RENAME TO orders;\n"
+const USERS_AGAIN: str = "CREATE TABLE users_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO users_new SELECT id, name FROM users;\nDROP TABLE users;\nALTER TABLE users_new RENAME TO users;\n"
+const LAST: str = "CREATE INDEX i2 ON orders(team_id);\n"
+
+fn blames(setup: str, migration: str, bug: str, options: str, statement: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let query = if bug == "orders are gone" { "SELECT 'orders are gone' WHERE NOT EXISTS (SELECT 1 FROM orders)" } else { "SELECT 'user without orders' FROM users WHERE id NOT IN (SELECT user_id FROM orders) LIMIT 1" }
+    let r = both("$SHOP $setup", asks(query), migration, bug, options)?
+    holds("where", line(r, "Where"), statement)
+    holds("the case", read("case.sql")?.split("-- the migration")[1], statement)
+    lacks("the case", read("case.sql")?, "SECRET")
+    r
+}
+
+test "a rebuild that took a foreign key away keeps DROP TABLE users harmless" {
+    provide { std.sys.Host } {
+        let r = blames("", "CREATE TABLE orders_new(id INTEGER PRIMARY KEY, buyer TEXT, team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE);\nINSERT INTO orders_new SELECT o.id, u.name, o.team_id FROM orders o JOIN users u ON u.id = o.user_id;\nDROP TABLE orders;\nALTER TABLE orders_new RENAME TO orders;\nDROP TABLE users;\nDROP TABLE teams;\n${LAST}ALTER TABLE orders ADD COLUMN note TEXT;\n", "orders are gone", "", "DROP TABLE teams")?
+        want("where", line(r, "Where"), "statement 6, DROP TABLE teams")
+    }
+}
+
+test "a rebuild of users after the damage gets no blame" {
+    provide { std.sys.Host } { let _ = blames("", "${ORDERS}CREATE INDEX i1 ON orders(user_id);\n${LAST}DROP TABLE teams;\n${USERS_AGAIN}ALTER TABLE users ADD COLUMN note TEXT;\n", "user without orders", "", "DROP TABLE teams")? }
+}
+
+test "a trigger that is dropped, made and dropped again gets no blame" {
+    provide { std.sys.Host } { let _ = blames(TRAP, "DROP TRIGGER touched;\nUPDATE users SET name = trim(name);\n${TRAP}DROP TRIGGER touched;\nUPDATE users SET name = upper(name);\n${LAST}DROP TABLE teams;\nALTER TABLE orders ADD COLUMN note TEXT;\n", "orders are gone", "", "DROP TABLE teams")? }
+}
+
+test "a CREATE TRIGGER IF NOT EXISTS that SQLite skipped gets no blame" {
+    provide { std.sys.Host } { let _ = blames("CREATE TRIGGER touched AFTER UPDATE ON users BEGIN UPDATE users SET name = name WHERE 0; END;", "${TRAP.replace("TRIGGER touched", "TRIGGER IF NOT EXISTS touched")}UPDATE users SET name = trim(name);\n${LAST}DROP TABLE teams;\nALTER TABLE orders ADD COLUMN note TEXT;\n", "orders are gone", "", "DROP TABLE teams")? }
+}
+
+test "a file with its own BEGIN and COMMIT is looked into half way" {
+    provide { std.sys.Host } { let _ = blames("", "BEGIN;\n${ORDERS}COMMIT;\nBEGIN;\n${USERS_AGAIN}DROP TABLE teams;\n${LAST}COMMIT;\n", "user without orders", "--no-transaction", "DROP TABLE teams")? }
+}
+
+test "a byte order mark does not hide the first PRAGMA" {
+    provide { std.sys.Host } {
+        let _ = blames("", "\u{FEFF}PRAGMA foreign_keys=OFF;\n${USERS_AGAIN}PRAGMA foreign_keys=ON;\nDROP TABLE teams;\n", "user without orders", "--no-transaction", "DROP TABLE teams")?
+        holds("the case", read("case.sql")?, "PRAGMA foreign_keys=OFF;\nCREATE TABLE users_new")
+    }
+}
+
+test "while a table is away the report names all statements in between" {
+    provide { std.sys.Host } {
+        let r = blames("", "CREATE INDEX i1 ON orders(user_id);\n${USERS_AGAIN}$LAST", "user without orders", "", "DROP TABLE users")?
+        want("where", line(r, "Where"), "statements 4 to 5, DROP TABLE users to ALTER TABLE users_new RENAME TO users")
+    }
+}
+
+test "a transaction that cannot be committed half way is looked at further back" {
+    provide { std.sys.Host } {
+        let r = blames("CREATE TABLE audit(id INTEGER PRIMARY KEY, team INTEGER REFERENCES big(id) DEFERRABLE INITIALLY DEFERRED); CREATE TABLE big(id INTEGER PRIMARY KEY);", "CREATE INDEX i1 ON orders(user_id);\nINSERT INTO audit VALUES(1, 5);\nDROP TABLE teams;\nINSERT INTO big VALUES(5);\n$LAST", "user without orders", "", "")?
+        want("where", line(r, "Where"), "statements 2 to 4, INSERT INTO audit VALUES(1, 5) to INSERT INTO big VALUES(5)")
+        holds("the case", read("case.sql")?, "DROP TABLE teams;")
+    }
+}
+
+test "the full database decides when the smallest sample blames another statement" {
+    provide { std.sys.Host } { let _ = blames("", "DELETE FROM orders WHERE id < 11;\n${LAST}DROP TABLE teams;\n", "orders are gone", "", "DROP TABLE teams")? }
+}
+
+test "what later statements depend on stays: settings, a dropped trigger and a dropped index" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE batch(id INTEGER PRIMARY KEY); CREATE TABLE tag(id INTEGER PRIMARY KEY, name TEXT, batch_id INTEGER REFERENCES batch(id) ON DELETE CASCADE); CREATE UNIQUE INDEX tag_name ON tag(name); INSERT INTO batch VALUES(1), (2); ${upto(100)} INSERT INTO tag SELECT i, 'SECRET' || i, NULL FROM n;"
+        let r = both(sql, asks("SELECT 'tag without a copy' FROM tag WHERE batch_id IS NULL AND name NOT IN (SELECT name FROM tag WHERE batch_id IS NOT NULL) AND EXISTS (SELECT 1 FROM pragma_table_info('tag') WHERE name = 'copied') LIMIT 1"), "ALTER TABLE tag ADD COLUMN copied INTEGER;\nDROP INDEX tag_name;\nINSERT OR IGNORE INTO tag(name, batch_id) SELECT name, 1 FROM tag;\nDROP TABLE batch;\n", "tag without a copy", "")?
+        want("where", line(r, "Where"), "statement 4, DROP TABLE batch")
+        lacks("the case", read("case.sql")?, "INDEX")
+        let five = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'), ('SECRET');", "PRAGMA defer_foreign_keys=ON;\nPRAGMA legacy_alter_table=ON;\nPRAGMA recursive_triggers=ON;\nPRAGMA ignore_check_constraints=ON;\nPRAGMA case_sensitive_like=ON;\nPRAGMA cache_size=100;\nPRAGMA recursive_triggers=ON;\nCREATE UNIQUE INDEX u ON users(email);\n", "")?
+        want("the five settings and the index", size(five), "1/2/6")
+        lacks("the case", read("case.sql")?, "cache_size")
+    }
+}

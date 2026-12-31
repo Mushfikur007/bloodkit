@@ -1,12 +1,6 @@
 /// The cutting loop. SQLite makes the cuts inside a copy, so only positions are held here, never rows.
 namespace bugcut
 
-/// How a try shows the problem.
-pub enum Probe {
-    /// By what the migration does to the database.
-    Damage { want: Outcome, mode: Mode }
-}
-
 /// A view, trigger or index: how DROP names it ("INDEX \"by_x\""), how `Step` names it ("index by_x"), and its table.
 pub struct Piece { pub drop: str, pub name: str, pub table: str, pub sql: str }
 
@@ -138,29 +132,10 @@ fn placed(base: sqlite.Db, change: str, mut run: Run) -> bool needs { Machine } 
     fits
 }
 
-/// Does the problem show in the file at `run.room/work.db`? Uses the file up.
-pub fn shows(steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
-    match probe {
-        .Damage { want, mode } => {
-            let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { .. } => return false }
-            let follow: Follow = if want.losses.len() == 0 { .Nothing } else { .Only { table: want.losses[0].table.clone() } }
-            busy(run, db, run.limit)
-            let bad = try {
-                let got = rehearse(db, steps, mode, follow)?
-                same(want, got) && (mode.names_only || !turned_to_text(want.seen, got.seen, steps))
-            } catch { sqlite.Error { .. } => false }
-            if idle(run) { run.late += 1; bad = false }
-            sqlite.close(db)
-            bad
-        }
-    }
-}
-
 /// One try: copy `base`, make the cut in the copy, look again.
 pub fn holds(base: sqlite.Db, change: str, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
-    if stopped(run) { return false }
     run.tries += 1
-    placed(base, change, mut run) && shows(steps, probe, mut run) && !stopped(run)
+    proves(steps, probe, mut run) { mut r => placed(base, change, mut r) }
 }
 
 /// Keeps the cut in `base` when the problem survived it.

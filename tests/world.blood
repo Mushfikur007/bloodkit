@@ -24,7 +24,7 @@ pub fn fixture(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.s
 pub fn make(name: str, sql: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
     // The stock shell protects the schema; a few tests have to write a broken one.
     put("make.sql", ".dbconfig defensive off\n$sql")?
-    let r = sh("sqlite3 -bail $name < make.sql")?
+    let r = sh("rm -f $name $name-wal $name-shm $name-journal; sqlite3 -bail $name < make.sql")?
     if r.code != 0 { std.test.fail_msg("could not build $name: ${r.err}") }
 }
 
@@ -74,3 +74,18 @@ pub fn lacks(what: str, got: str, part: str) needs { std.test.Asserts } { if got
 
 /// bugcut ended with this exit code.
 pub fn ended(r: Ran, code: u64) needs { std.test.Asserts } { if r.code != code { std.test.fail_msg("exit code ${r.code}, wanted $code\n${r.out}${r.err}") } }
+
+/// Builds a.db and check.sh, and lets bugcut run that script.
+pub fn check(sql: str, script: str, options: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    make("a.db", sql)?
+    put("check.sh", script)?
+    bugcut("a.db --check 'sh check.sh' $options")?
+}
+
+/// What check.sh says about the case before its migration and after it, each as "text shown? exit code".
+pub fn before_and_after(text: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = sh("rm -f before.db after.db; sed '/^-- the migration$$/,$$d' case.sql | sqlite3 before.db; sqlite3 after.db < case.sql")?
+    (said(sh("BUGCUT_DB=before.db sh check.sh")?, text), said(sh("BUGCUT_DB=after.db sh check.sh")?, text))
+}
+
+fn said(r: Ran, text: str) -> str { "${if r.out.contains(text) || r.err.contains(text) { "shown" } else { "not shown" }}, exit code ${r.code}" }

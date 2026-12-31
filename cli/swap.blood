@@ -77,15 +77,16 @@ pub fn stand_in(literal: str, k: u64, shaped: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Builds the case from its own text at `run.room/work.db` and looks for the problem in it.
-pub fn text_shows(b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
-    if stopped(run) { return false }
+/// Builds the case from its own text and looks for the problem in it.
+pub fn text_shows(b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } { proves(steps, probe, mut run) { mut r => built(b, r) } }
+
+fn built(b: Before, run: Run) -> bool needs { Machine } {
     let path = "${run.room}/work.db"
     clear(path)
     let db = sqlite.open(path) catch { sqlite.Error { .. } => return false }
-    let built = try { let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; BEGIN; ${sql_of(b)} COMMIT")?; true } catch { sqlite.Error { .. } => false }
+    let good = try { let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; BEGIN; ${sql_of(b)} COMMIT")?; true } catch { sqlite.Error { .. } => false }
     sqlite.close(db)
-    built && shows(steps, probe, mut run) && !stopped(run)
+    good
 }
 
 /// What could not be made up freely: columns that keep a real value, and columns where only the shape is real.

@@ -35,18 +35,22 @@ pub fn main() -> u8 {
 
 fn asked(a: Args) -> Ask fails { End } {
     if a.migration is .None && a.check is .None { fail End { code: 2, why: "say what the problem is, with --migration FILE, --check COMMAND, or both" } }
-    if a.check is .Some(_) { fail End { code: 2, why: "--check isn't built yet" } }
-    if a.text is .Some(_) { fail End { code: 2, why: "--match belongs to --check" } }
+    let command: Option<Command> = match (a.check, a.text) {
+        (.Some(line), .Some(text)) if !text.is_empty() => .Some(Command { line: line.clone(), text: text.clone() })
+        (.Some(_), _) => fail End { code: 2, why: "--check needs --match TEXT, the text that the command prints when the bug shows" }
+        (.None, .Some(_)) => fail End { code: 2, why: "--match belongs to --check" }
+        (.None, .None) => .None
+    }
     if a.timeout is .Some(s) { if s == 0 { fail End { code: 2, why: "--timeout must be at least one second" } } }
     if a.foreign_keys != "on" && a.foreign_keys != "off" { fail End { code: 2, why: "--foreign-keys takes on or off" } }
-    Ask { db: a.db.clone(), migration: a.migration.clone() ?? "", out: a.out.clone(), timeout: a.timeout, foreign_keys: a.foreign_keys == "on", no_transaction: a.no_transaction }
+    Ask { db: a.db.clone(), migration: a.migration.clone(), command, out: a.out.clone(), timeout: a.timeout, foreign_keys: a.foreign_keys == "on", no_transaction: a.no_transaction }
 }
 
-struct Job { ask: Ask, room: str, line: std.sync.Shared<std.sync.Mutex<Line>> }
+struct Job { ask: Ask, room: str, env: Vec<str>, line: std.sync.Shared<std.sync.Mutex<Line>> }
 
 fn work(move j: Job) -> Answer needs { Machine, std.sys.Stdio } {
-    let Job { ask, room, line } = move j
-    let run = Run { line: move line, room, limit: 0, tries: 0, late: 0 }
+    let Job { ask, room, env, line } = move j
+    let run = Run { line: move line, room, limit: 0, tries: 0, late: 0, env, asked: 0 }
     let answer = investigate(ask, mut run)
     let Run { line: shared, .. } = move run
     std.sync.Shared.release_mutex(move shared)
@@ -59,7 +63,7 @@ fn start(a: Args) -> u8 needs { Outside } {
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bugcut: cannot listen for signals"); return 2 } }
     std.sys.Fs.create_dir_mode(room, 448) catch { std.sys.IoError { .. } => { let _ = try std.sys.Signals.close(move signals); std.sys.Stdio.eprintln("bugcut: cannot make the folder $room"); return 2 } }
     let line = std.sync.Shared.new_mutex(Line { db: nobody(), until: 0, late: false, stop: false })
-    let answer: Answer = match move (std.sys.Thread.spawn(Job { ask, room: room.clone(), line: line.share() }) { move j => work(move j) }) {
+    let answer: Answer = match move (std.sys.Thread.spawn(Job { ask, room: room.clone(), env: std.sys.Env.vars().map { v => "${v.0}=${v.1}" }, line: line.share() }) { move j => work(move j) }) {
         .Ok(t) => { listen(t, signals, line, room); std.sys.Thread.join(move t) }
         .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Job { line: unused, .. } = move arg; std.sync.Shared.release_mutex(move unused); Answer { code: 2, out: "", err: "cannot start a thread" } }
     }
