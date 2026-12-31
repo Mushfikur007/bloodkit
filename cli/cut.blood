@@ -4,62 +4,75 @@ namespace bugcut
 /// A view, trigger or index: how DROP names it ("INDEX \"by_x\""), how `Step` names it ("index by_x"), and its table.
 pub struct Piece { pub drop: str, pub name: str, pub table: str, pub sql: str }
 
+/// Triggers come last: one of them can stand on a view.
 pub fn pieces(db: sqlite.Db) -> Vec<Piece> needs { sqlite.Lib } fails { sqlite.Error } {
-    let rows = sqlite.query(db, "SELECT type, name, lower(tbl_name), sql FROM sqlite_schema WHERE type IN ('view','trigger','index') AND sql IS NOT NULL ORDER BY type")?
+    let rows = sqlite.query(db, "SELECT type, name, lower(tbl_name), sql FROM sqlite_schema WHERE type IN ('view','trigger','index') AND sql IS NOT NULL ORDER BY type='trigger', rowid")?
     rows.map { r => Piece { drop: "${r[0]} ${ident(r[1])}", name: "${r[0]} ${r[1].lower()}", table: r[2].clone(), sql: r[3].clone() } }
 }
 
-/// A foreign key: the parent table, its own columns and the parent's as an SQL list, and "this parent row is that one".
-pub struct Key { pub parent: str, pub own: str, pub theirs: str, pub equal: str }
+/// A foreign key: the parent table and the columns on both sides. Several keys can stand on the same columns; `nth` tells
+/// them apart, in the order of the table's definition.
+pub struct Key { pub parent: str, pub own: Vec<str>, pub theirs: Vec<str>, pub nth: u64 }
 
 pub fn keys(db: sqlite.Db, table: str) -> Vec<Key> needs { sqlite.Lib } fails { sqlite.Error } {
     let out: Vec<Key> = []
     let last = ""
-    for r in sqlite.query(db, "SELECT id, \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(l.\"table\") WHERE pk=l.seq+1)) FROM pragma_foreign_key_list(${text(table)}) l ORDER BY id, seq")? {
-        let own = ident(r[2])
-        let theirs = ident(r[3])
-        let equal = "q.$theirs IS p.$theirs"
-        if r[0] == last {
-            let i = out.len() - 1
-            out[i].own.push(", $own")
-            out[i].theirs.push(", $theirs")
-            out[i].equal.push(" AND $equal")
-        } else { out.push(Key { parent: r[1].clone(), own, theirs, equal }) }
+    for r in sqlite.query(db, "SELECT id, \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(l.\"table\") WHERE pk=l.seq+1)) FROM pragma_foreign_key_list(${text(table)}) l ORDER BY id DESC, seq")? {
+        if r[0] == last { let i = out.len() - 1; out[i].own.push(r[2].clone()); out[i].theirs.push(r[3].clone()) } else { out.push(Key { parent: r[1].clone(), own: [r[2].clone()], theirs: [r[3].clone()], nth: 0 }) }
         last = r[0].clone()
     }
+    for i in 0..out.len() { let n: u64 = 0; for j in 0..i { if same_names(out[j].own, out[i].own) { n += 1 } }; out[i].nth = n }
     out
 }
 
+pub fn same_names(a: Vec<str>, b: Vec<str>) -> bool { std.text.join(a, "\n").lower() == std.text.join(b, "\n").lower() }
+
+/// "The child's row c points at the parent's row p." The parent stands on the left, so its type and its collation count, as they
+/// do in SQLite's own check.
+pub fn meets(k: Key) -> str {
+    let out: Vec<str> = []
+    for i in 0..k.own.len() { out.push("p.${ident(k.theirs[i])} = c.${ident(k.own[i])}") }
+    std.text.join(out, " AND ")
+}
+
+/// "The child's row c points anywhere." With a NULL in it a key points nowhere.
+pub fn filled(k: Key) -> str { std.text.join(k.own.map { o => "c.${ident(o)} IS NOT NULL" }, " AND ") }
+
 fn has_table(db: sqlite.Db, name: str) -> bool needs { sqlite.Lib } { (number(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND lower(name)=lower(${text(name)})") ?? 0) > 0 }
 
-/// What tells the rows of `table` apart: the row number, or the primary key where there is none.
+/// What tells the rows of `table` apart: the row number under a name that no column has taken, or the primary key.
 fn row_key(db: sqlite.Db, table: str) -> str needs { sqlite.Lib } {
-    if (number(db, "SELECT wr FROM pragma_table_list(${text(table)}) WHERE schema='main'") ?? 0) == 0 { return "rowid" }
+    let without = (number(db, "SELECT wr FROM pragma_table_list(${text(table)}) WHERE schema='main'") ?? 0) == 1
+    let taken = columns(db, table).map { c => c.lower() }
+    if !without { for name in ["rowid", "_rowid_", "oid"] { if !taken.contains(name) { return name.clone() } } }
     let rows = sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)}) WHERE pk>0 ORDER BY pk") catch { sqlite.Error { .. } => return "rowid" }
     std.text.join(rows.map { r => ident(r[0]) }, ", ")
 }
 
-/// "a IS NOT NULL AND b IS NOT NULL" for the columns of a key: with a NULL in it a key points nowhere.
-fn filled(columns: str) -> str { "${columns.replace("\", \"", "\" IS NOT NULL AND \"")} IS NOT NULL" }
+fn is_number(key: str) -> bool { one_of("rowid _rowid_ oid", key) }
 
 /// One broken link of `pragma_foreign_key_check(t) c`, told apart by the parent and by its own columns: two keys can
 /// point at the same table.
 fn link_name(table: str) -> str { "c.parent||'('||(SELECT group_concat(\"from\") FROM pragma_foreign_key_list(${text(table)}) WHERE id=c.fkid)||')'" }
 
+/// Our own temporary tables. No table of the user's is called like this.
+const BROKEN: str = "temp.\"bugcut: broken links\""
+fn broken_rows(table: str) -> str { "temp.${ident("bugcut: broken rows of $table")}" }
+
 /// Remembers the links that are broken already. They aren't ours to clean up, and a cut may break no other.
 fn note_broken_links(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
-    let _ = sqlite.query(db, "DROP TABLE IF EXISTS temp.broken; CREATE TEMP TABLE broken(t, r, link); CREATE INDEX temp.broken_row ON broken(t, r)")?
+    let _ = sqlite.query(db, "DROP TABLE IF EXISTS $BROKEN; CREATE TABLE $BROKEN(t, r, link); CREATE INDEX temp.\"bugcut: by row\" ON \"bugcut: broken links\"(t, r)")?
     for t in tables(db)? {
         // Asked table by table: one key that points at a column without a unique index makes the check fail for the whole database.
-        let _ = sqlite.query(db, "INSERT INTO temp.broken SELECT c.\"table\", c.rowid, ${link_name(t.name)} FROM pragma_foreign_key_check(${text(t.name)}) c") catch { sqlite.Error { .. } => [] }
+        let _ = sqlite.query(db, "INSERT INTO $BROKEN SELECT c.\"table\", c.rowid, ${link_name(t.name)} FROM pragma_foreign_key_check(${text(t.name)}) c") catch { sqlite.Error { .. } => [] }
         let key = row_key(db, t.name)
-        if key == "rowid" { continue }
+        if is_number(key) { continue }
         // Without a row number the rows are remembered by their primary key.
-        let own = "temp.${ident("broken ${t.name}")}"
-        let _ = sqlite.query(db, "DROP TABLE IF EXISTS $own; CREATE TABLE $own AS SELECT $key FROM ${ident(t.name)} WHERE 0")?
+        let own = broken_rows(t.name)
+        let _ = sqlite.query(db, "DROP TABLE IF EXISTS $own; CREATE TABLE $own AS SELECT $key FROM main.${ident(t.name)} WHERE 0")?
         for k in keys(db, t.name)? {
-            let lost = if has_table(db, k.parent) { " AND (${k.own}) NOT IN (SELECT ${k.theirs} FROM ${ident(k.parent)})" } else { "" }
-            let _ = sqlite.query(db, "INSERT INTO $own SELECT $key FROM ${ident(t.name)} WHERE ${filled(k.own)}$lost") catch { sqlite.Error { .. } => [] }
+            let lost = if has_table(db, k.parent) { " AND NOT EXISTS (SELECT 1 FROM main.${ident(k.parent)} p WHERE ${meets(k)})" } else { "" }
+            let _ = sqlite.query(db, "INSERT INTO $own SELECT $key FROM main.${ident(t.name)} c WHERE ${filled(k)}$lost") catch { sqlite.Error { .. } => [] }
         }
     }
 }
@@ -67,21 +80,20 @@ fn note_broken_links(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } 
 fn breaks_a_link(db: sqlite.Db) -> bool needs { sqlite.Lib } fails { sqlite.Error } {
     for t in tables(db)? {
         let name = text(t.name)
-        let fresh = number(db, "SELECT count(*) FROM (SELECT 1 FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM temp.broken b WHERE b.t=$name AND b.r=c.rowid AND b.link=${link_name(t.name)}) LIMIT 1)") ?? 0
-        let more = number(db, "SELECT (SELECT count(*) FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NULL) > (SELECT count(*) FROM temp.broken b WHERE b.t=$name AND b.r IS NULL)") ?? 0
+        let fresh = number(db, "SELECT count(*) FROM (SELECT 1 FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM $BROKEN b WHERE b.t=$name AND b.r=c.rowid AND b.link=${link_name(t.name)}) LIMIT 1)") ?? 0
+        let more = number(db, "SELECT (SELECT count(*) FROM pragma_foreign_key_check($name) c WHERE c.rowid IS NULL) > (SELECT count(*) FROM $BROKEN b WHERE b.t=$name AND b.r IS NULL)") ?? 0
         if fresh + more > 0 { return true }
     }
     false
 }
 
-/// Rows whose parent is missing, counted up to `most`: listing them all can take a lot of memory.
-pub fn broken_links(db: sqlite.Db, most: u64) -> u64 needs { sqlite.Lib } fails { sqlite.Error } {
-    let n: u64 = 0
+/// How many rows of each link are broken, as "table: parent(columns)" with a count.
+pub fn broken_by_link(db: sqlite.Db) -> Vec<(str, u64)> needs { sqlite.Lib } fails { sqlite.Error } {
+    let out: Vec<(str, u64)> = []
     for t in tables(db)? {
-        n += number(db, "SELECT count(*) FROM (SELECT 1 FROM pragma_foreign_key_check(${text(t.name)}) LIMIT ${most - n})") ?? 0
-        if n >= most { break }
+        for r in sqlite.query(db, "SELECT ${link_name(t.name)}, count(*) FROM pragma_foreign_key_check(${text(t.name)}) c GROUP BY 1") catch { sqlite.Error { .. } => [] } { out.push(("${t.name}: ${r[0]}", std.num.parse_u64(r[1]) ?? 0)) }
     }
-    n
+    out
 }
 
 /// Makes one cut with foreign keys and triggers off, so it removes exactly what it says.
@@ -103,10 +115,11 @@ fn take_children(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
         grew = false
         for t in all {
             let key = row_key(db, t.name)
-            let old = if key == "rowid" { "rowid NOT IN (SELECT r FROM temp.broken WHERE t=${text(t.name)})" } else { "($key) NOT IN (SELECT $key FROM temp.${ident("broken ${t.name}")})" }
+            let old = if is_number(key) { "$key NOT IN (SELECT r FROM $BROKEN WHERE t=${text(t.name)})" } else { "($key) NOT IN (SELECT $key FROM ${broken_rows(t.name)})" }
             for k in keys(db, t.name)? {
                 if !has_table(db, k.parent) { continue }
-                let gone = sqlite.query(db, "DELETE FROM ${ident(t.name)} WHERE ${filled(k.own)} AND (${k.own}) NOT IN (SELECT ${k.theirs} FROM ${ident(k.parent)}) AND $old; SELECT changes()")?
+                // A key that SQLite itself can't follow, such as one to a table without a primary key, has no children to take.
+                let gone = sqlite.query(db, "DELETE FROM main.${ident(t.name)} AS c WHERE ${filled(k)} AND NOT EXISTS (SELECT 1 FROM main.${ident(k.parent)} p WHERE ${meets(k)}) AND $old; SELECT changes()") catch { sqlite.Error { .. } => continue }
                 if gone[0][0] != "0" { grew = true }
             }
         }
@@ -123,10 +136,10 @@ pub fn clone_of(base: sqlite.Db, work: str) -> sqlite.Db needs { Machine } fails
 
 /// Puts a copy of `base` with the cut at `run.room/work.db`. False when the cut can't be made or breaks a link.
 fn placed(base: sqlite.Db, change: str, mut run: Run) -> bool needs { Machine } {
-    let db = clone_of(base, "${run.room}/work.db") catch { sqlite.Error { .. } | std.sys.IoError { .. } => return false }
+    let db = clone_of(base, "${run.room}/work.db") catch { sqlite.Error { .. } | std.sys.IoError { .. } => { run.stuck = true; return false } }
     if change.is_empty() { sqlite.close(db); return true }
     busy(run, db, run.limit)
-    let fits = try { make_cut(db, change)?; !breaks_a_link(db)? } catch { sqlite.Error { .. } => false }
+    let fits = try { make_cut(db, change)?; !breaks_a_link(db)? } catch { sqlite.Error { message, .. } => { if is_jammed(message) { run.stuck = true }; false } }
     if idle(run) { run.late += 1; fits = false }
     sqlite.close(db)
     fits
@@ -189,12 +202,17 @@ pub fn sample(base: sqlite.Db, path: str, k: u64) -> sqlite.Db needs { sqlite.Li
                     if !has_table(base, key.parent) { continue }
                     let (child, parent) = (ident(t.name), ident(key.parent))
                     let cols = std.text.join(columns(base, key.parent).map { c => ident(c) }, ", ")
+                    let pairs: Vec<str> = []
+                    for c in key.theirs { pairs.push("q.${ident(c)} IS p.${ident(c)}") }
                     let change = if removing {
-                        "DELETE FROM small.$child WHERE (${key.own}) IN (SELECT ${key.theirs} FROM main.$parent) AND (${key.own}) NOT IN (SELECT ${key.theirs} FROM small.$parent)"
+                        "DELETE FROM small.$child AS c WHERE EXISTS (SELECT 1 FROM main.$parent p WHERE ${meets(key)}) AND NOT EXISTS (SELECT 1 FROM small.$parent p WHERE ${meets(key)})"
                     } else {
-                        "INSERT OR IGNORE INTO small.$parent($cols) SELECT $cols FROM main.$parent p WHERE (${key.theirs}) IN (SELECT ${key.own} FROM small.$child) AND NOT EXISTS (SELECT 1 FROM small.$parent q WHERE ${key.equal})"
+                        // Here the parent is on the left of IN, which lets SQLite use its index.
+                        let theirs = std.text.join(key.theirs.map { c => "p.${ident(c)}" }, ", ")
+                        let own = std.text.join(key.own.map { c => ident(c) }, ", ")
+                        "INSERT OR IGNORE INTO small.$parent($cols) SELECT $cols FROM main.$parent p WHERE ($theirs) IN (SELECT $own FROM small.$child) AND NOT EXISTS (SELECT 1 FROM small.$parent q WHERE ${std.text.join(pairs, " AND ")})"
                     }
-                    if sqlite.query(base, "$change; SELECT changes()")?[0][0] != "0" { grew = true }
+                    if (sqlite.query(base, "$change; SELECT changes()") catch { sqlite.Error { .. } => continue })[0][0] != "0" { grew = true }
                 }
             }
         }
@@ -239,11 +257,11 @@ fn drops(ps: Vec<Piece>) -> str { std.text.join(ps.map { p => "DROP ${p.drop}" }
 
 /// The DELETE for the rows at positions `from..to`. They sit next to each other, so two row numbers are enough.
 fn row_cut(base: sqlite.Db, table: str, from: u64, to: u64) -> str needs { sqlite.Lib } {
-    let t = ident(table)
+    let t = "main.${ident(table)}"
     let k = row_key(base, table)
-    if k != "rowid" { return "DELETE FROM $t WHERE ($k) IN (SELECT $k FROM $t ORDER BY $k LIMIT ${to - from} OFFSET $from)" }
-    let ends = sqlite.query(base, "SELECT (SELECT rowid FROM $t ORDER BY rowid LIMIT 1 OFFSET $from), (SELECT rowid FROM $t ORDER BY rowid LIMIT 1 OFFSET ${to - 1})") catch { sqlite.Error { .. } => return "" }
-    "DELETE FROM $t WHERE rowid BETWEEN ${ends[0][0]} AND ${ends[0][1]}"
+    if !is_number(k) { return "DELETE FROM $t WHERE ($k) IN (SELECT $k FROM $t ORDER BY $k LIMIT ${to - from} OFFSET $from)" }
+    let ends = sqlite.query(base, "SELECT (SELECT $k FROM $t ORDER BY $k LIMIT 1 OFFSET $from), (SELECT $k FROM $t ORDER BY $k LIMIT 1 OFFSET ${to - 1})") catch { sqlite.Error { .. } => return "" }
+    "DELETE FROM $t WHERE $k BETWEEN ${ends[0][0]} AND ${ends[0][1]}"
 }
 
 fn has_step(steps: Vec<Step>, n: u64) -> bool { steps.any { s => s.n == n } }

@@ -25,7 +25,7 @@ fn entry(mut out: str, label: str, lines: Vec<str>) {
     for i in 0..lines.len() {
         out.push(if i == 0 { head } else { "" })
         for _ in (if i == 0 { head.len() } else { 0 })..19 { out.push(" ") }
-        out.push("${lines[i]}\n")
+        out.push("${flat(lines[i])}\n")
     }
 }
 

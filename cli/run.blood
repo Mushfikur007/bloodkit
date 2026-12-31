@@ -21,6 +21,8 @@ pub struct Run {
     pub env: Vec<str>
     /// Runs of the command so far.
     pub asked: u64
+    /// The temporary folder takes no more. Then a try that fails says nothing about the problem.
+    pub stuck: bool
 }
 
 pub fn nobody() -> sqlite.Db { sqlite.Db { raw: 0 } }
@@ -30,6 +32,9 @@ pub fn busy(run: Run, db: sqlite.Db, limit: u64) {
     let until = if limit == 0 { 0 } else { std.perf.now_ns() + limit }
     std.sync.Shared.with_mutex(run.line) { mut l => l.db = db; l.until = until; l.late = false }
 }
+
+/// Does this message of SQLite mean that the disk is full or fails?
+pub fn is_jammed(message: str) -> bool { message == "database or disk is full" || message == "disk I/O error" }
 
 /// Answers whether the limit was hit. After this the database may be closed.
 pub fn idle(run: Run) -> bool { std.sync.Shared.with_mutex(run.line) { mut l => l.db = nobody(); l.until = 0; l.late } }

@@ -1,0 +1,234 @@
+/// Faults that a review found: odd names, keys that match only the way SQLite compares them, and input that is too large.
+namespace bugcut_tests
+
+/// The sqlite3 shell runs a line that starts with a dot, unless a statement is open.
+const BREAKS: str = "x\n.shell touch pwned\n--"
+
+/// Gives the orders another parent table.
+const MOVE_ORDERS: str = "CREATE TABLE o2(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES accounts(id));\nINSERT INTO o2 SELECT * FROM orders;\nDROP TABLE orders;\nALTER TABLE o2 RENAME TO orders;\n"
+const ORDERS_OF_USERS: str = "CREATE TABLE users(id INTEGER PRIMARY KEY); INSERT INTO users VALUES(1), (2); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id)); INSERT INTO orders VALUES(1, 1), (2, 2);"
+
+/// Deletes a user with foreign keys off and later copies the orders with them on. Only the DELETE does harm, so the case
+/// without it has to work.
+fn blames_the_delete(users: str, orders: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let sql = "CREATE TABLE users(id $users); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id TEXT REFERENCES users(id)); INSERT INTO orders VALUES $orders;"
+    let r = migrate(sql, "PRAGMA foreign_keys=OFF;\nDELETE FROM users WHERE archived = 1;\nPRAGMA foreign_keys=ON;\nCREATE TABLE o2(id INTEGER PRIMARY KEY, user_id TEXT REFERENCES users(id));\nINSERT INTO o2 SELECT * FROM orders;\n", "--no-transaction")?
+    ended(r, 1)
+    want("the case", shown("case.sql")?, "FOREIGN KEY constraint failed")
+    let _ = sh("sed '/^DELETE/d' case.sql > nodelete.sql")?
+    want("the case without its DELETE", shown("nodelete.sql")?, "")
+}
+
+test "a child key of another type stays with its parent" {
+    provide { std.sys.Host } { blames_the_delete("INTEGER PRIMARY KEY, archived INTEGER); INSERT INTO users VALUES (509, 0), (510, 1", "(1, '509'), (2, '510')")? }
+}
+
+test "a child key in other letter case stays with its parent" {
+    provide { std.sys.Host } { blames_the_delete("TEXT PRIMARY KEY COLLATE NOCASE, archived INTEGER); INSERT INTO users VALUES ('Ann', 1), ('Bob', 0", "(1, 'ann'), (2, 'bob')")? }
+}
+
+test "a view whose table is gone does not hide a cut column" {
+    provide { std.sys.Host } {
+        // the CHECK works only where double quotes may hold text, and there a cut "title" quietly becomes the word title
+        let sql = "CREATE TABLE songs(id INTEGER PRIMARY KEY, title TEXT, kind TEXT CHECK (kind <> \"none\")); INSERT INTO songs VALUES(1, 'SECRET', 'x'), (2, 'SECRET', 'x'); CREATE VIEW dangling AS SELECT a FROM old;"
+        let r = migrate(sql, "CREATE TABLE s2(id INTEGER PRIMARY KEY, title TEXT UNIQUE);\nINSERT INTO s2 SELECT id, \"title\" FROM songs;\n", "")?
+        ended(r, 1)
+        holds("the case", read("case.sql")?, "\"songs\"(\"id\", \"title\")")
+        want("the case", shown("case.sql")?, "UNIQUE constraint failed: s2.title")
+    }
+}
+
+test "a line break in a name starts no shell command" {
+    provide { std.sys.Host } {
+        for c in [
+            ("a table", "CREATE TABLE \"$BREAKS\"(id INTEGER PRIMARY KEY); INSERT INTO \"$BREAKS\" VALUES(1);", "DELETE FROM \"$BREAKS\";\n"),
+            // the header names this column, because its value has to stay
+            ("a column", "CREATE TABLE t(id INTEGER PRIMARY KEY, \"$BREAKS\" TEXT); INSERT INTO t VALUES(1, 'stays');", "DELETE FROM t WHERE \"$BREAKS\" = 'stays';\n"),
+        ] {
+            ended(migrate(c.1, c.2, "")?, 1)
+            holds("the case for ${c.0}", shown("case.sql")?, "0 of 1 ")
+            want("files that the case for ${c.0} made", sh("ls pwned 2>/dev/null")?.out, "")
+            lacks("the header for ${c.0}", read("case.sql")?.split("PRAGMA foreign_keys=OFF;")[0], "\n.")
+        }
+    }
+}
+
+test "an INSTEAD OF trigger on a view is no trouble" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO people VALUES(1, 'SECRET'), (2, 'SECRET'); CREATE VIEW v AS SELECT id, name FROM people; CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO people(name) VALUES(NEW.name); END;"
+        ended(migrate(sql, "DELETE FROM people WHERE id = 2;\n", "")?, 1)
+        let r = migrate(sql, "ALTER TABLE people ADD COLUMN age INTEGER;\n", "")?
+        ended(r, 0)
+        holds("SQLite", line(r, "SQLite"), "unknown double-quoted names are errors")
+    }
+}
+
+test "two foreign keys on one column are told apart" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE tenants(id INTEGER PRIMARY KEY); INSERT INTO tenants VALUES(1), (2); CREATE TABLE settings(id INTEGER PRIMARY KEY); INSERT INTO settings VALUES(1), (2); CREATE TABLE docs(id INTEGER PRIMARY KEY, tenant INTEGER REFERENCES tenants(id) REFERENCES settings(id)); INSERT INTO docs VALUES(1, 1), (2, 2);")?
+        for gone in ["settings", "tenants"] {
+            put("m.sql", "DROP TABLE $gone;\n")?
+            let r = bugcut("a.db --migration m.sql --foreign-keys off")?
+            ended(r, 1)
+            want("problem", line(r, "Problem"), "the migration leaves docs(tenant) pointing at $gone, which is gone")
+            want("the case", shown("case.sql")?, "docs(tenant) points at $gone, which is gone")
+            want("without the migration", shown_without_migration("case.sql")?, "")
+        }
+    }
+}
+
+test "a key column with a double quote in its name keeps it" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, \"we\"\"ird\" INTEGER REFERENCES p(id));", "DROP TABLE p;\n", "")?
+        ended(r, 1)
+        want("the case", shown("case.sql")?, "c(we\"ird) points at p, which is gone")
+        want("without the migration", shown_without_migration("case.sql")?, "")
+    }
+}
+
+test "a DEFAULT in double quotes is listed, also when something has that name" {
+    provide { std.sys.Host } {
+        // UNIQUE, because SQLite can't drop such a column, so the DEFAULT stays in the case
+        for c in [("\"Smith\"", "CREATE TABLE smith(id INTEGER PRIMARY KEY);"), ("\"id\"", "")] {
+            let r = migrate("${c.1} CREATE TABLE people(id INTEGER PRIMARY KEY, owner TEXT UNIQUE DEFAULT ${c.0}, n INTEGER); INSERT INTO people VALUES(1, 'SECRET a', 1), (2, 'SECRET b', 2);", "DELETE FROM people WHERE n = 2;\n", "")?
+            ended(r, 1)
+            holds("values in SQL", line(r, "Values in SQL"), "${c.0} in table people")
+        }
+    }
+}
+
+test "a time limit that is far too large is bad input" {
+    provide { std.sys.Host } {
+        let r = migrate(LOG, "DELETE FROM log;\n", "--timeout 18446744074")?
+        ended(r, 2)
+        holds("stderr", r.err, "--timeout")
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "a key that turns into a number is a changed value" {
+    provide { std.sys.Host } {
+        // the third key looks the same afterwards, but it was text and is a number now
+        let r = migrate("CREATE TABLE places(zip TEXT PRIMARY KEY, city TEXT); INSERT INTO places VALUES('01234', 'SECRET a'), ('02345', 'SECRET b'), ('10001', 'SECRET c');", "CREATE TABLE p2(zip INTEGER PRIMARY KEY, city TEXT);\nINSERT INTO p2 SELECT * FROM places;\nDROP TABLE places;\nALTER TABLE p2 RENAME TO places;\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "places.zip (3 rows)")
+    }
+}
+
+test "a key that only changes its letter case is a changed value" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE codes(code TEXT PRIMARY KEY COLLATE NOCASE, n INTEGER); INSERT INTO codes VALUES('ABC', 1), ('DEF', 2);", "UPDATE codes SET code = lower(code);\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "codes.code (2 rows)")
+    }
+}
+
+test "a NULL in a primary key is no change" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE k(code TEXT PRIMARY KEY, n INTEGER); INSERT INTO k VALUES('a', 1), (NULL, 2);", "CREATE TABLE z(a);\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "none")
+    }
+}
+
+test "links to a parent key in other letter case count as links" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE country(code TEXT PRIMARY KEY COLLATE NOCASE); INSERT INTO country VALUES('de'), ('fr'); CREATE TABLE city(id INTEGER PRIMARY KEY, c TEXT REFERENCES country(code) ON DELETE SET NULL); INSERT INTO city VALUES(1, 'DE'), (2, 'FR'), (3, 'DE');"
+        let r = migrate(sql, "CREATE TABLE c2(code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT);\nINSERT INTO c2(code) SELECT code FROM country;\nDROP TABLE country;\nALTER TABLE c2 RENAME TO country;\n", "")?
+        ended(r, 1)
+        holds("problem", line(r, "Problem"), "breaks links from city(c) to country")
+        want("the case", shown("case.sql")?, "0 of 1 links from city(c) to country left")
+        want("without the migration", shown_without_migration("case.sql")?, "1 of 1 links from city(c) to country left")
+    }
+}
+
+test "links that move to another table are whole without the migration" {
+    provide { std.sys.Host } {
+        ended(migrate("$ORDERS_OF_USERS CREATE TABLE accounts(id INTEGER PRIMARY KEY); INSERT INTO accounts VALUES(1);", MOVE_ORDERS, "--foreign-keys off")?, 1)
+        holds("the case", shown("case.sql")?, "0 of 1 links from orders(user_id)")
+        holds("without the migration", shown_without_migration("case.sql")?, "1 of 1 links from orders(user_id)")
+    }
+}
+
+test "links that move to a new table are whole without the migration" {
+    provide { std.sys.Host } {
+        ended(migrate(ORDERS_OF_USERS, "CREATE TABLE accounts(id INTEGER PRIMARY KEY);\n$MOVE_ORDERS", "--foreign-keys off")?, 1)
+        holds("the case", shown("case.sql")?, "0 of 1 links from orders(user_id)")
+        holds("without the migration", shown_without_migration("case.sql")?, "1 of 1 links from orders(user_id)")
+    }
+}
+
+test "a rebuild that skips a row blames the INSERT and not the DROP" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE u(id INTEGER PRIMARY KEY, mail TEXT); INSERT INTO u VALUES(1, 'SECRET'), (2, 'SECRET'), (3, 'SECRET b');", "CREATE TABLE u2(id INTEGER PRIMARY KEY, mail TEXT UNIQUE);\nINSERT OR IGNORE INTO u2 SELECT * FROM u;\nDROP TABLE u;\nALTER TABLE u2 RENAME TO u;\n", "")?
+        ended(r, 1)
+        holds("where", line(r, "Where"), "statement 2, INSERT OR IGNORE")
+    }
+}
+
+test "a value in the migration is listed with its place in the case" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES(1, 'aa'), (2, 'bb');", "CREATE TABLE z1(a);\nCREATE TABLE z2(a);\nDELETE FROM t WHERE x = 'bb';\n", "")?
+        ended(r, 1)
+        // the third statement of the file is the first one of the case
+        holds("where", line(r, "Where"), "statement 3, DELETE FROM t")
+        want("values in SQL", line(r, "Values in SQL"), "'bb' in statement 1 of the case")
+    }
+}
+
+test "a shell command in the migration is bad input" {
+    provide { std.sys.Host } {
+        let r = migrate(LOG, ".bail on\nDELETE FROM log;\n", "")?
+        ended(r, 2)
+        holds("stderr", r.err, ".bail on")
+        holds("stderr", r.err, "no SQL")
+    }
+}
+
+test "a byte order mark inside a string stays" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES(1, '\u{FEFF}a'), (2, 'b');", "UPDATE t SET x = replace(x, '\u{FEFF}', '');\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "t.x (1 row)")
+    }
+}
+
+test "a table named broken can lose a row" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE broken(id INTEGER PRIMARY KEY, url TEXT); INSERT INTO broken VALUES(1, 'SECRET a'), (2, 'SECRET b'), (3, 'SECRET c');", "DELETE FROM broken WHERE id = 2;\n", "")?
+        ended(r, 1)
+        want("the case", shown("case.sql")?, "0 of 1 broken left")
+    }
+}
+
+test "a column named rowid does not stop the cutting" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE t(rowid TEXT, v TEXT); ${upto(300)} INSERT INTO t SELECT 'SECRET' || i, 'v' || i FROM n;", "DELETE FROM t WHERE v = 'v299';\n", "")?
+        ended(r, 1)
+        want("size", size(r), "1/1/1")
+    }
+}
+
+test "a table with 1,200 columns can be compared" {
+    provide { std.sys.Host } {
+        let columns = "id INTEGER PRIMARY KEY"
+        for i in 1..1200 { columns.push(", c$i TEXT") }
+        let r = migrate("CREATE TABLE wide($columns); INSERT INTO wide(id, c1) VALUES(1, 'SECRET');", "ALTER TABLE wide ADD COLUMN x TEXT;\n", "")?
+        ended(r, 0)
+        want("new", line(r, "New"), "column wide.x")
+        want("changed values", line(r, "Changed values"), "none")
+    }
+}
+
+test "40,000 semicolons in one text take less than five seconds" {
+    provide { std.sys.Host } {
+        let page = ""
+        for _ in 0..40000 { page.push("&nbsp;<b>x</b>") }
+        make("a.db", "CREATE TABLE page(id INTEGER PRIMARY KEY, body TEXT);")?
+        put("m.sql", "INSERT INTO page(body) VALUES('$page');\n")?
+        let r = sh("date +%s > at; \"$$BUGCUT\" a.db --migration m.sql; code=$$?; echo $$(( $$(date +%s) - $$(cat at) )) > took; exit $$code")?
+        ended(r, 0)
+        let took = read("took")?.trim().clone()
+        if (std.num.parse_u64(took) ?? 999) > 5 { std.test.fail_msg("it took $took seconds") }
+    }
+}

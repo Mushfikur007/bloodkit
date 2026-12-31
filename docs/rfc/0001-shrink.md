@@ -66,6 +66,7 @@ These are bad input:
 
 - FILE has its own `BEGIN`, and neither a marker nor `--no-transaction` says that it runs without a transaction.
 - FILE contains `ATTACH` or `VACUUM INTO`. The first could change the original, the second writes the data to another file. A plain `VACUUM` works.
+- FILE holds a command of the `sqlite3` shell, such as `.bail on`. That is no SQL, and whoever loads the case would run it too.
 - With both `--migration` and `--check`, the migration itself fails. Shrink that failure first, with `--migration` alone.
 
 ### When the migration isn't a SQL file
@@ -183,7 +184,7 @@ The report prints the settings and the SQLite version.
 |---|---|
 | 0 | No problem found |
 | 1 | Problem found. The case is written and confirmed |
-| 2 | Bad input, or bugcut could not run, for example because the database is busy or damaged, or changed while it was being copied |
+| 2 | Bad input, or bugcut could not run, for example because the database is busy or damaged, because it changed while it was being copied, or because the disk is full |
 | 3 | No clear answer: inconclusive, already there before the migration, or stopped with Ctrl-C |
 
 bugcut writes a case only with exit code 1.
@@ -267,7 +268,7 @@ The same input gives the same case, as long as your command behaves the same and
 ## Privacy and safety
 
 - **bugcut only reads the original and creates no file beside it.** Where a WAL database has a `-shm` file already, SQLite keeps it up to date: it is an index that all programs share.
-- **The temporary folder** is readable only by you. bugcut deletes it on every exit except a forced kill or a power cut, and once more if a leftover process of your command puts a file back.
+- **The temporary folder** is readable only by you. bugcut deletes it on every exit except a crash of its own, a forced kill or a power cut, and once more if a leftover process of your command puts a file back.
 - **bugcut tries to swap every row value.** It doesn't guess which columns are sensitive, so it can't guess wrong. It names every column where a real value stays.
 - **A made-up value can still tell something.** `'01111'` for `'01234'` keeps the length and the leading zero. The report and the case header list columns with such same-shape values separately.
 - **Values can hide in SQL.** Table and column names stay. Defaults, checks, triggers and migration statements can hold real values too. bugcut removes comments. It lists every string, number and blob that is left, and every word after `DEFAULT`, each with its place, so you can check them before sharing. A double-quoted word that names nothing is on the list too, because many SQLite builds read it as text. It leaves out `''` and one-digit numbers, because nearly every schema has a `DEFAULT 0`.

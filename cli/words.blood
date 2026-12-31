@@ -99,6 +99,8 @@ pub struct Step {
     pub makes: str
     /// The table whose rows it changes: INSERT, UPDATE, DELETE, CREATE TABLE AS.
     pub fills: str
+    /// The table that it drops.
+    pub drops: str
     /// The trigger, index or view that it makes or drops, like "trigger touched".
     pub makes_piece: str
     pub drops_piece: str
@@ -111,7 +113,7 @@ pub fn step_of(n: u64, sql: str) -> Step {
     let w = names(sql)
     let makes = made_table(w)
     let fills = if makes.is_empty() { changed_table(w) } else if w.contains("select") || w.contains("values") { makes.clone() } else { "" }
-    Step { n, sql: sql.clone(), makes, fills, makes_piece: piece(w, "create"), drops_piece: piece(w, "drop"), renames: renamed(w), pragma: w.len() > 0 && w[0] == "pragma", words: w }
+    Step { n, sql: sql.clone(), makes, fills, drops: if w.len() > 2 && w[0] == "drop" && w[1] == "table" { name_at(w, 2) } else { "" }, makes_piece: piece(w, "create"), drops_piece: piece(w, "drop"), renames: renamed(w), pragma: w.len() > 0 && w[0] == "pragma", words: w }
 }
 
 fn one_of(list: str, word: str) -> bool { " $list ".contains(" $word ") }
@@ -182,8 +184,8 @@ pub fn quoted_words(sql: str) -> Vec<str> {
     out
 }
 
-/// Every value written in `sql` itself. Text in double quotes counts unless it names something in `known`,
-/// because many SQLite builds read it as a value.
+/// Every value written in `sql` itself. Text in double quotes counts unless it names something in `known`, because many SQLite
+/// builds read it as a value. So does any other quoted word that names nothing.
 pub fn values_in(sql: str, known: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let after_default = false
@@ -193,8 +195,11 @@ pub fn values_in(sql: str, known: Vec<str>) -> Vec<str> {
             // Nothing hides in '' or in a single digit, and nearly every schema has a DEFAULT 0.
             .Value { text } => if text == "''" || text.len() == 1 { "" } else { text.clone() }
             // SQLite reads every word after DEFAULT as text, also a bare one or one in brackets.
-            .Other { text } => if after_default && is_text(text) { text.clone() } else { "" }
-            .Quoted { text } => if after_constraint || known.contains(unquoted(text).lower()) { "" } else { text.clone() }
+            .Other { text } => {
+                let quoted = text.starts_with("[") || text.starts_with("`")
+                if after_default && is_text(text) { text.clone() } else if quoted && !after_constraint && !known.contains(text[1..text.len() - 1].lower()) { text.clone() } else { "" }
+            }
+            .Quoted { text } => if after_default || !(after_constraint || known.contains(unquoted(text).lower())) { text.clone() } else { "" }
             .Comment => ""
         }
         if !found.is_empty() && !out.contains(found) { out.push(found) }
@@ -214,7 +219,7 @@ fn is_text(word: str) -> bool {
 /// The "up" part of a migration file, and the marker that says it runs without a transaction.
 pub fn marks(given: str) -> (str, Option<str>) {
     // SQLite skips a byte order mark, and so has everything that looks at how a statement starts.
-    let file = given.replace("\u{FEFF}", "")
+    let file = if given.starts_with("\u{FEFF}") { given[3..given.len()].clone() } else { given.clone() }
     let up = ""
     let mark: Option<str> = if file.starts_with("-- no-transaction") { .Some("-- no-transaction") } else { .None }
     for line in file.split("\n") {

@@ -43,3 +43,15 @@ test "no temporary folder is left after success, bad input and a failure" {
         want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
     }
 }
+
+test "a full temporary folder is no answer about the bug" {
+    provide { std.sys.Host } {
+        // No file may grow past 200 KB, and the shell ignores the signal for that, so writing fails as on a full disk.
+        make("a.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); ${upto(500)} INSERT INTO t SELECT i, printf('%.100c', 'x') FROM n;")?
+        put("m.sql", "INSERT INTO t(x) SELECT a.x FROM t a, t b LIMIT 20000;\nDELETE FROM t WHERE id = 1;\n")?
+        let r = sh("trap '' XFSZ; ulimit -f 400; \"$$BUGCUT\" a.db --migration m.sql")?
+        ended(r, 2)
+        holds("stderr", r.err, "cannot write in the temporary folder")
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}

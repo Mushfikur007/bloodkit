@@ -6,7 +6,7 @@ namespace bugcut
 pub struct Grid { pub table: str, pub sql: str, pub cols: Vec<str>, pub rows: Vec<Vec<str>>, pub group: Vec<u64> }
 
 /// The case before its migration: tables with rows, then views, triggers and indexes.
-pub struct Before { pub stamp: str, pub grids: Vec<Grid>, pub pieces: Vec<str> }
+pub struct Before { pub stamp: str, pub grids: Vec<Grid>, pub pieces: Vec<str>, pub broken: Vec<(str, u64)> }
 
 pub fn before(db: sqlite.Db) -> Before needs { sqlite.Lib } fails { sqlite.Error } {
     let grids: Vec<Grid> = []
@@ -26,7 +26,9 @@ pub fn before(db: sqlite.Db) -> Before needs { sqlite.Lib } fails { sqlite.Error
             } }
         }
     }
-    Before { stamp: stamps(db)?, grids, pieces: pieces(db)?.map { p => bare(p.sql) } }
+    let b = Before { stamp: stamps(db)?, grids, pieces: pieces(db)?.map { p => bare(p.sql) }, broken: [] }
+    b.broken = broken_in(b)
+    b
 }
 
 fn group_of(grids: Vec<Grid>, table: str, col: str) -> Option<u64> {
@@ -80,14 +82,29 @@ pub fn stand_in(literal: str, k: u64, shaped: bool) -> str {
 /// Builds the case from its own text and looks for the problem in it.
 pub fn text_shows(b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } { proves(steps, probe, mut run) { mut r => built(b, r) } }
 
-fn built(b: Before, run: Run) -> bool needs { Machine } {
+/// The links that are broken in the case before its values are made up. A made-up value may break no other.
+pub fn broken_in(b: Before) -> Vec<(str, u64)> needs { sqlite.Lib } {
+    let db = sqlite.open(":memory:") catch { sqlite.Error { .. } => return [] }
+    let out = try { let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; ${sql_of(b)}")?; broken_by_link(db)? } catch { sqlite.Error { .. } => [] }
+    sqlite.close(db)
+    out
+}
+
+/// Puts a database made from the text of the case at `run.room/work.db`.
+pub fn built(b: Before, run: Run) -> bool needs { Machine } {
     let path = "${run.room}/work.db"
     clear(path)
     let db = sqlite.open(path) catch { sqlite.Error { .. } => return false }
-    let good = try { let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; BEGIN; ${sql_of(b)} COMMIT")?; true } catch { sqlite.Error { .. } => false }
+    let good = try {
+        let _ = sqlite.query(db, "PRAGMA foreign_keys=OFF; BEGIN; ${sql_of(b)} COMMIT")?
+        broken_by_link(db)?.all { now => b.broken.any { old => old.0 == now.0 && old.1 >= now.1 } }
+    } catch { sqlite.Error { .. } => false }
     sqlite.close(db)
     good
 }
+
+/// A value without its quotes: '510' in one table can point at 510 in another.
+fn face(literal: str) -> str { if literal.starts_with("'") { literal[1..literal.len() - 1].clone() } else { literal.clone() } }
 
 /// What could not be made up freely: columns that keep a real value, and columns where only the shape is real.
 pub struct Kept { pub real: Vec<str>, pub shape: Vec<str> }
@@ -101,7 +118,7 @@ pub fn swap(mut b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> Kept
         let where_: Vec<str> = []
         for g in b.grids { for c in 0..g.cols.len() { if g.group[c] == x {
             where_.push("${g.table}.${g.cols[c]}")
-            for r in g.rows { if r[c] != "NULL" && !real.contains(r[c]) { real.push(r[c].clone()) } }
+            for r in g.rows { if r[c] != "NULL" && !(real.any { v => face(v) == face(r[c]) }) { real.push(r[c].clone()) } }
         } } }
         if real.len() == 0 { continue }
         let done = false
@@ -113,7 +130,7 @@ pub fn swap(mut b: Before, steps: Vec<Step>, probe: Probe, mut run: Run) -> Kept
             if bare_truth { continue }
             let next = b.clone()
             for g in mut next.grids { for c in 0..g.cols.len() { if g.group[c] == x { for r in mut g.rows {
-                if (real.find_index { v => v == r[c] }) is .Some(at) { r[c] = stand_in(real[at], at, shaped) }
+                if (real.find_index { v => face(v) == face(r[c]) }) is .Some(at) { r[c] = stand_in(r[c], at, shaped) }
             } } } }
             run.tries += 1
             if text_shows(next, steps, probe, mut run) {

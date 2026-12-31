@@ -30,3 +30,10 @@ test "names_only turns an unknown double-quoted name into an error" {
         close(db)
     }
 }
+
+test "semicolons in quotes and comments end no statement" {
+    provide { Lib } {
+        assert split("INSERT INTO a VALUES('x;y''z;'); -- no; end\nSELECT \"a;b\", [c;d] /* e; */ FROM `f;g`;").len() == 2
+        assert split("SELECT 'never closed; SELECT 1;").len() == 1
+    }
+}
