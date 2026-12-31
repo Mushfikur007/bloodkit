@@ -273,7 +273,7 @@ The same input gives the same case, as long as your command behaves the same and
 - **Values can hide in SQL.** Table and column names stay. Defaults, checks, triggers and migration statements can hold real values too. bugcut removes comments. It lists every string, number and blob that is left, and every word after `DEFAULT`, each with its place, so you can check them before sharing. A double-quoted word that names nothing is on the list too, because many SQLite builds read it as text. It leaves out `''` and one-digit numbers, because nearly every schema has a `DEFAULT 0`.
 - **bugcut never calls a case anonymous.**
 - **`--check` isn't a sandbox.** Your command runs with your rights. If it opens the original instead of `BUGCUT_DB`, it changes the original.
-- **No network.** bugcut asks Blood for files, environment, terminal, processes and threads. It doesn't ask for network access.
+- **No network.** bugcut asks Blood for files, environment, terminal, processes, threads and the clock. It doesn't ask for network access.
 
 ## Parts
 

@@ -85,6 +85,16 @@ test "values that hide in SQL are listed with their place, and comments go" {
     }
 }
 
+test "values in a trigger and in the migration are listed, whatever their quotes" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE visit(id INTEGER PRIMARY KEY, phone TEXT); CREATE TABLE vip(id INTEGER PRIMARY KEY, phone TEXT NOT NULL); INSERT INTO visit VALUES(1, 'SECRET a'), (2, 'SECRET b'); CREATE TRIGGER mark AFTER UPDATE ON visit BEGIN INSERT INTO vip(phone) SELECT nullif('5550004444', new.phone); END;"
+        let r = migrate(sql, "UPDATE visit SET phone = '5550004444' WHERE id = 2;\n", "")?
+        ended(r, 1)
+        holds("values in SQL", r.out, "'5550004444' in trigger mark, statement 1")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
 test "the numbers that an app keeps in the file stay and are listed" {
     provide { std.sys.Host } {
         let r = migrate("PRAGMA user_version=3; PRAGMA application_id=77; CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');", "CREATE UNIQUE INDEX u ON users(email);\n", "")?

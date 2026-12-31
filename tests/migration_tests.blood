@@ -55,6 +55,16 @@ test "a missing column shrinks to the statement that names it" {
     }
 }
 
+test "a missing table shrinks to the statement that names it" {
+    provide { std.sys.Host } {
+        let r = migrate(doubles(), "CREATE INDEX i ON other(id);\nINSERT INTO nowhere SELECT * FROM users;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration fails: no such table: nowhere")
+        want("size", size(r), "0/0/1")
+        want("the case", shown("case.sql")?, "no such table: nowhere")
+    }
+}
+
 test "a migration that only adds things is no problem" {
     provide { std.sys.Host } {
         let r = migrate(doubles(), "ALTER TABLE users ADD COLUMN age INTEGER;\n", "")?

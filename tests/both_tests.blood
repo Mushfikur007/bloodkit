@@ -90,9 +90,13 @@ test "a cut that crashes the command before the migration does not count" {
     provide { std.sys.Host } {
         let sql = "CREATE TABLE settings(value TEXT); INSERT INTO settings VALUES('EUR'); CREATE TABLE price(id INTEGER PRIMARY KEY, amount INTEGER); ${upto(400)} INSERT INTO price SELECT i, iif(i = 77, 5, i * 100) FROM n;"
         let script = "if ! sqlite3 \"$$BUGCUT_DB\" 'SELECT currency FROM price LIMIT 1' > /dev/null 2>&1; then [ \"$$(sqlite3 \"$$BUGCUT_DB\" 'SELECT count(*) FROM settings')\" = 1 ] || exit 9; fi\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price of zero' FROM price WHERE amount = 0 LIMIT 1\"\n"
-        let r = both(sql, script, "ALTER TABLE price ADD COLUMN currency TEXT;\nUPDATE price SET currency = (SELECT value FROM settings), amount = amount / 100;\nDROP TABLE settings;\n", "a price of zero", "")?
-        want("size", size(r), "2/2/2")
-        want("before", before_and_after("a price of zero")?.0, "not shown, exit code 0")
+        for wrap in [script.clone(), "sh real.sh | head -5\n", "sh real.sh\necho checked\n"] {
+            // behind the pipe only stderr tells of the crash
+            put("real.sh", script.replace("exit 9", "{ echo no currency >&2; exit 9; }"))?
+            let r = both(sql, wrap, "ALTER TABLE price ADD COLUMN currency TEXT;\nUPDATE price SET currency = (SELECT value FROM settings), amount = amount / 100;\nDROP TABLE settings;\n", "a price of zero", "")?
+            want("size with: $wrap", size(r), "2/2/2")
+            want("before with: $wrap", before_and_after("a price of zero")?.0, "not shown, exit code 0")
+        }
     }
 }
 
