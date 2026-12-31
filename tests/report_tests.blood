@@ -49,6 +49,16 @@ test "the header of the case names versions, damage and values" {
     }
 }
 
+test "a blob never reaches a case unnamed" {
+    provide { std.sys.Host } {
+        // a blob stands in a case as hex: 5345435245 is SECRE
+        let r = migrate("CREATE TABLE photo(id INTEGER PRIMARY KEY, data BLOB, name TEXT); ${upto(100)} INSERT INTO photo SELECT i, CAST('SECRET' || i AS BLOB), 'n' || (i % 90) FROM n;", "CREATE TABLE p2(id INTEGER PRIMARY KEY, data BLOB, name TEXT UNIQUE);\nINSERT INTO p2 SELECT * FROM photo;\n", "")?
+        ended(r, 1)
+        lacks("the case", read("case.sql")?, "5345435245")
+        want("real values", line(r, "Real values left"), "none")
+    }
+}
+
 test "a value that has to stay is named in the report and in the header" {
     provide { std.sys.Host } {
         let sql = "CREATE TABLE plans(id INTEGER PRIMARY KEY, tier TEXT, note TEXT); ${upto(200)} INSERT INTO plans SELECT i, iif(i = 150, 'enterprise-legacy', 'free'), 'SECRET' || i FROM n;"

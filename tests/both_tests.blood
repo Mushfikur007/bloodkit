@@ -103,7 +103,7 @@ test "a cut that crashes the command before the migration does not count" {
 test "a command that cannot read the old schema is said to do so" {
     provide { std.sys.Host } {
         let r = both(PRICES, "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price ' || 'of zero' FROM price WHERE cents = 0 LIMIT 1\"\n", CENTS, "a price of zero", "")?
-        want("before", line(r, "Before"), "your command ends with exit code 1 there, so it may not be able to read the old schema")
+        want("before", line(r, "Before"), "the command ends with exit code 1 there, so it may not be able to read the old schema")
     }
 }
 

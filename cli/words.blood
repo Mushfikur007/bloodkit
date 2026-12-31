@@ -185,6 +185,27 @@ fn changed_table(w: Vec<str>) -> str {
     ""
 }
 
+/// The tables that a trigger writes to.
+pub fn written_by(trigger: str) -> Vec<str> {
+    let w = names(trigger)
+    let out: Vec<str> = []
+    for i in 1..w.len() {
+        if w[i - 1] != "begin" && w[i - 1] != ";" { continue }
+        let t = changed_table(w.slice(i, w.len()))
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+/// A function of the sqlite3 shell that this statement calls, or "". A table can have the same name.
+pub fn shell_call(s: Step) -> str {
+    for i in 1..s.words.len() {
+        if s.words[i] != "(" || !one_of("edit writefile load_extension", s.words[i - 1]) { continue }
+        if i < 2 || !one_of("into table exists references on with .", s.words[i - 2]) { return s.words[i - 1].clone() }
+    }
+    ""
+}
+
 fn renamed(w: Vec<str>) -> (str, str) {
     if w.len() < 6 || w[0] != "alter" { return ("", "") }
     for i in 2..w.len() - 2 { if w[i] == "rename" && w[i + 1] == "to" { return (w[i - 1].clone(), w[i + 2].clone()) } }

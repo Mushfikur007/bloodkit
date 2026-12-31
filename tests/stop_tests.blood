@@ -10,10 +10,12 @@ test "a signal in the middle of a statement ends bugcut within a second" {
         put("m.sql", ENDLESS)?
         let before = sh("cksum a.db")?.out
         for signal in ["INT", "TERM", "HUP"] {
-            let r = sh("\"$$BUGCUT\" a.db --migration m.sql & p=$$!; sleep 1; date +%s > at; kill -$signal $$p; wait $$p; code=$$?; echo $$(( $$(date +%s) - $$(cat at) )) > took; exit $$code")?
+            let from = std.perf.now_ns()
+            let r = sh("\"$$BUGCUT\" a.db --migration m.sql & p=$$!; sleep 1; kill -$signal $$p; wait $$p")?
+            // one second is the sleep, and starting the shell takes a moment
+            let took = (std.perf.now_ns() - from) / 1000000
+            if took > 2200 { std.test.fail_msg("$signal took ${took - 1000} ms") }
             if r.code != 3 { std.test.fail_msg("$signal: exit code ${r.code}, wanted 3\n${r.out}${r.err}") }
-            let took = read("took")?.trim().clone()
-            if took != "0" && took != "1" { std.test.fail_msg("$signal took $took seconds") }
             holds("stderr", r.err, "stopped")
         }
         want("the original", sh("cksum a.db")?.out, before)

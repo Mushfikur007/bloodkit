@@ -237,6 +237,7 @@ Gone:              table order_items (10,000 rows)
 New:               table order_lines (10,000 rows)
 Changed values:    none
 Mode:              one transaction (the default), foreign keys on
+SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
 ```
 
 ## How it cuts

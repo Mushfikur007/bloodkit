@@ -17,6 +17,13 @@ test "a statement knows what it makes, fills, drops and renames" {
     assert step(" pragma foreign_keys = off").pragma
 }
 
+test "what a trigger writes to, and calls into the sqlite3 shell" {
+    assert written_by("CREATE TRIGGER t AFTER UPDATE ON a WHEN new.x IN (SELECT x FROM b) BEGIN INSERT OR IGNORE INTO c SELECT * FROM d; UPDATE main.e SET y = 1; DELETE FROM c; END") == ["c", "e"]
+    assert shell_call(step("SELECT a, edit('x', 'y')")) == "edit"
+    assert shell_call(step("INSERT INTO t SELECT \"writefile\"('a', x) FROM u")) == "writefile"
+    assert shell_call(step("INSERT INTO edit(id) VALUES(1)")) == ""
+}
+
 test "comments go, and everything else stays as it is" {
     assert bare("-- one\nSELECT /* two */ '--no', \"/*no*/\" -- three") == "SELECT   '--no', \"/*no*/\""
 }

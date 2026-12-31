@@ -9,5 +9,7 @@ if [ -z "$BUGCUT" ]; then
 fi
 # The cases have to work in every plain sqlite3 on this machine.
 for s in /usr/bin/sqlite3 /opt/homebrew/opt/sqlite/bin/sqlite3; do [ -x "$s" ] && shells="$shells $s"; done
+# Under emulation a test takes ten times as long.
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-180000}"
 export BUGCUT BUGCUT_FIXTURES="$PWD/tests/fixtures" BUGCUT_SHELLS="${BUGCUT_SHELLS:-$shells}"
 exec blood test "$@"

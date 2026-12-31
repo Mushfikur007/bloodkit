@@ -1,0 +1,46 @@
+namespace bugcut
+
+fn failed(error: str, at: u64) -> Outcome { Outcome { error: error.clone(), at, keys: [], owed: 0, losses: [], broken: [], gone: [], seen: nothing_seen(false) } }
+fn lost(tables: Vec<(str, u64)>) -> Outcome {
+    let o = failed("", 0)
+    for t in tables { o.losses.push(Loss { table: t.0.clone(), before: 9, after: 1, at: t.1 }) }
+    o
+}
+
+test "another statement, another message or another key is another problem" {
+    let want = failed("UNIQUE constraint failed: t.a", 3)
+    assert same(want, failed("UNIQUE constraint failed: t.a", 3))
+    assert !same(want, failed("UNIQUE constraint failed: t.a", 2))
+    assert !same(want, failed("UNIQUE constraint failed: t.b", 3))
+    assert !same(want, failed("", 0))
+    let key = failed("FOREIGN KEY constraint failed", 0)
+    key.keys = ["a: p(x)", "a: q(y)"]
+    key.owed = 4
+    let got = key.clone()
+    got.keys = ["a: q(y)"]
+    assert same(key, got)
+    got.keys = ["b: p(x)"]
+    assert !same(key, got)
+    got.keys = []
+    assert !same(key, got)
+    got.keys = ["a: p(x)"]
+    got.owed = 2
+    assert !same(key, got)
+}
+
+test "damage to another table, or by another statement, is another problem" {
+    let want = lost([("orders", 4), ("items", 4)])
+    assert same(want, lost([("orders", 4)]))
+    assert !same(want, lost([("orders", 2)]))
+    assert !same(want, lost([("items", 4)]))
+    assert !same(want, lost([("orders", 4), ("users", 4)]))
+    let gone = lost([("orders", 4)])
+    gone.gone = ["users"]
+    assert !same(want, gone)
+}
+
+test "the limit is 60 seconds, twice a longer first run, or what the user says" {
+    assert limit_of(.None, 5 * SECOND) == 60 * SECOND
+    assert limit_of(.None, 40 * SECOND) == 80 * SECOND
+    assert limit_of(.Some(3), 40 * SECOND) == 3 * SECOND
+}

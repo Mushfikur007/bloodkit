@@ -85,6 +85,12 @@ test "a full-text table goes, stays empty, or ends without an answer" {
         ended(empty, 1)
         want("size", size(empty), "1/0/1")
         lacks("the case", read("case.sql")?, "SECRET")
+        put("m.sql", "CREATE TABLE place(id INTEGER);\n")?
+        let grid = bugcut("a.db --migration m.sql")?
+        ended(grid, 1)
+        want("size with an R-Tree", size(grid), "1/0/1")
+        put("m.sql", "CREATE TABLE p2(x INTEGER CHECK (x < 1));\nINSERT INTO p2 SELECT x1 FROM place;\n")?
+        ended(bugcut("a.db --migration m.sql")?, 3)
         put("m.sql", "CREATE TABLE copy(body TEXT CHECK (body NOT LIKE '%words'));\nINSERT INTO copy SELECT body FROM doc;\n")?
         let rows = bugcut("a.db --migration m.sql")?
         ended(rows, 3)

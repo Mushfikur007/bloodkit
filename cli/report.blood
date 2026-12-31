@@ -56,7 +56,7 @@ pub fn report(f: Found, run: Run, ms: u64, path: str) -> str needs { sqlite.Lib 
         changed(mut out, f.changes)
         entry(mut out, "Mode", mode_lines(f.mode))
     }
-    if !f.story.before.is_empty() { entry(mut out, "Before", ["your command ${f.story.before} there, so it may not be able to read the old schema"]) }
+    if !f.story.before.is_empty() { entry(mut out, "Before", ["the command ${f.story.before} there, so it may not be able to read the old schema"]) }
     entry(mut out, "SQLite", [sqlite_line(f.mode)])
     let (tables, rows, steps) = f.size_before
     let left = f.before.grids.fold(0u64) { n, g => n + g.rows.len() }
@@ -81,8 +81,9 @@ fn kept_numbers(stamp: str) -> (str, str) {
     (version, id)
 }
 
-pub fn all_well(m: Mode, c: Changes) -> str needs { sqlite.Lib } {
-    let out = "No damage found\n"
+/// Nothing is wrong, says `head`. What the migration changed is listed all the same.
+pub fn all_well(head: str, m: Mode, c: Changes) -> str needs { sqlite.Lib } {
+    let out = "$head\n"
     changed(mut out, c)
     entry(mut out, "Mode", mode_lines(m))
     entry(mut out, "SQLite", [sqlite_line(m)])

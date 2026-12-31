@@ -72,7 +72,7 @@ test "like Jellyfin #17907: a rebuild stops at a row whose parent is gone" {
         let r = bugcut("a.db --migration m.sql")?
         ended(r, 1)
         want("problem", line(r, "Problem"), "the migration fails: FOREIGN KEY constraint failed")
-        holds("size", size(r), "1/1/")
+        want("size", size(r), "1/1/5")
         want("the case", shown("case.sql")?, "FOREIGN KEY constraint failed")
         lacks("the case", read("case.sql")?, "SECRET")
         lacks("the case", read("case.sql")?, "ef_temp_Items\" RENAME")

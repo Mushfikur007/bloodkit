@@ -56,7 +56,7 @@ test "what later statements depend on stays in the case" {
     provide { std.sys.Host } {
         // Foreign keys are off for the first rebuild and on for the second, so only the second deletes the orders.
         let sql = "CREATE TABLE teams(id INTEGER PRIMARY KEY); CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE); ${upto(100)} INSERT INTO users SELECT i, 'SECRET' || i FROM n; INSERT INTO teams VALUES(1),(2),(3); ${upto(500)} INSERT INTO orders SELECT i, 1 + i % 100, 1 + i % 3 FROM n;"
-        let r = migrate(sql, "PRAGMA foreign_keys=OFF;\nCREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT * FROM users;\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\nPRAGMA foreign_keys=ON;\nDROP TABLE teams;\n", "--no-transaction")?
+        let r = migrate(sql, "-- +goose NO TRANSACTION\nPRAGMA foreign_keys=OFF;\nCREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT * FROM users;\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\nPRAGMA foreign_keys=ON;\nDROP TABLE teams;\n", "")?
         ended(r, 1)
         want("where", line(r, "Where"), "statement 7, DROP TABLE teams")
         want("the case", shown("case.sql")?, "0 of 1 orders left")

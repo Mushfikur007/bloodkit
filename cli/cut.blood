@@ -87,15 +87,6 @@ fn breaks_a_link(db: sqlite.Db) -> bool needs { sqlite.Lib } fails { sqlite.Erro
     false
 }
 
-/// How many rows of each link are broken, as "table: parent(columns)" with a count.
-pub fn broken_by_link(db: sqlite.Db) -> Vec<(str, u64)> needs { sqlite.Lib } fails { sqlite.Error } {
-    let out: Vec<(str, u64)> = []
-    for t in tables(db)? {
-        for r in sqlite.query(db, "SELECT ${link_name(t.name)}, count(*) FROM pragma_foreign_key_check(${text(t.name)}) c GROUP BY 1") catch { sqlite.Error { .. } => [] } { out.push(("${t.name}: ${r[0]}", std.num.parse_u64(r[1]) ?? 0)) }
-    }
-    out
-}
-
 /// Makes one cut with foreign keys and triggers off, so it removes exactly what it says.
 fn make_cut(db: sqlite.Db, change: str) needs { sqlite.Lib } fails { sqlite.Error } {
     sqlite.triggers(db, false)
@@ -223,10 +214,12 @@ pub fn sample(base: sqlite.Db, path: str, k: u64) -> sqlite.Db needs { sqlite.Li
     small
 }
 
-/// The triggers that write to a virtual table, such as those that keep a full-text index up to date. Without its rows they fail.
-pub fn on_virtual(db: sqlite.Db) -> Vec<Piece> needs { sqlite.Lib } fails { sqlite.Error } {
+/// The triggers that touch a virtual table, such as those that keep a full-text index up to date: those of the schema, and the numbers
+/// of the statements that make one or drop it again. Without the rows of that table they fail.
+pub fn on_virtual(db: sqlite.Db, steps: Vec<Step>) -> (Vec<Piece>, Vec<u64>) needs { sqlite.Lib } fails { sqlite.Error } {
     let virtual = tables(db)?.filter { t => t.is_virtual }.map { t => t.name.lower() }
-    pieces(db)?.filter { p => p.name.starts_with("trigger ") && (names(p.sql).any { w => virtual.contains(w) }) }
+    let made = steps.filter { s => s.makes_piece.starts_with("trigger ") && (s.words.any { w => virtual.contains(w) }) }
+    (pieces(db)?.filter { p => p.name.starts_with("trigger ") && (names(p.sql).any { w => virtual.contains(w) }) }, partners(steps, made, []).0)
 }
 
 /// Makes every virtual table again without its rows. They can't be cut, so none may reach a case.
@@ -275,7 +268,8 @@ fn has_step(steps: Vec<Step>, n: u64) -> bool { steps.any { s => s.n == n } }
 /// The steps without those that name one of these tables.
 fn leaving(steps: Vec<Step>, names: Vec<str>) -> Vec<Step> { steps.filter { s => !(names.any { t => s.words.contains(t) }) } }
 
-fn adds_rows(s: Step) -> bool { !s.fills.is_empty() && s.makes.is_empty() && (one_of("insert replace", s.words[0]) || (s.words[0] == "with" && (s.words.contains("insert") || s.words.contains("replace")))) }
+/// Does this statement move rows from one of these tables to another one, as in a rebuild?
+fn moves_rows(s: Step, names: Vec<str>) -> bool { !s.fills.is_empty() && s.words[0] != "update" && (names.any { n => n != s.fills && s.words.contains(n) }) }
 
 /// May these steps go? A statement that changed rows may be a repair, so it goes only when every table goes whose rows it changed.
 /// A PRAGMA that took effect changes how later statements run, so it goes only when none of them is left.
@@ -283,7 +277,7 @@ fn fair(steps: Vec<Step>, rest: Vec<Step>, acted: Vec<Act>, here: Vec<str>) -> b
     for s in steps {
         if has_step(rest, s.n) { continue }
         // A rebuild without its INSERT would empty the table by itself.
-        if adds_rows(s) && (rest.any { r => r.renames.0 == s.fills || (r.makes == s.fills && here.contains(s.fills)) }) { return false }
+        if moves_rows(s, all_names([s.fills.clone()], steps)) && (rest.any { r => r.renames.0 == s.fills || (r.makes == s.fills && here.contains(s.fills)) }) { return false }
         // The new table of a rebuild holds what the statement that filled it may have repaired, so it has to get its name.
         if here.contains(s.renames.1) && (acted.any { a => a.tables.contains(s.renames.0) }) { return false }
         let act = acted.find_index { a => a.n == s.n }
@@ -390,7 +384,10 @@ pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<Act>, probe: Probe, 
             cut_runs(count(base, t.name)) { from, to => try_cut(base, row_cut(base, t.name, from, to), steps, probe, mut run) }
         }
         for t in tables(base)? {
-            for c in columns(base, t.name) { let _ = try_cut(base, "ALTER TABLE ${ident(t.name)} DROP COLUMN ${ident(c)}", steps, probe, mut run) }
+            // Generated columns first: they read others.
+            let all = generated(base, t.name)
+            all.append_move(columns(base, t.name))
+            for c in all { let _ = try_cut(base, "ALTER TABLE ${ident(t.name)} DROP COLUMN ${ident(c)}", steps, probe, mut run) }
         }
         if weight(base, steps)? == start { break }
     }

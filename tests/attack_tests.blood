@@ -499,3 +499,123 @@ test "a COMMIT that fails names the statement that it fails for" {
         want("the case", shown("case.sql")?, "FOREIGN KEY constraint failed")
     }
 }
+
+// ---- What the review at the end of step 4 found.
+
+/// 60 members and guests. One guest has no name.
+fn people() -> str { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, kind TEXT); ${upto(60)} INSERT INTO users SELECT i, iif(i = 44, NULL, 'SECRET' || i), iif(i % 2 = 0, 'guest', 'member') FROM n;" }
+
+test "a call to a function of the shell is found behind the failing statement too" {
+    provide { std.sys.Host } {
+        let r = migrate(people(), "CREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT id, name FROM users WHERE kind = 'member';\nINSERT INTO u2 SELECT id, name FROM users WHERE kind = 'guest';\nINSERT INTO u2 SELECT 5000, edit('x', 'touch pwned; true');\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\n", "")?
+        ended(r, 2)
+        holds("stderr", r.err, "edit()")
+        ended(migrate(people(), "CREATE TABLE edit(id INTEGER PRIMARY KEY);\nINSERT INTO edit(id) VALUES(1);\n", "")?, 0)
+    }
+}
+
+test "statements behind the failing one are not in the case" {
+    provide { std.sys.Host } {
+        let r = migrate(people(), "CREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT id, name FROM users WHERE kind = 'member';\nINSERT INTO u2 SELECT id, name FROM users WHERE kind = 'guest';\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\n", "")?
+        ended(r, 1)
+        lacks("the case", read("case.sql")?, "DROP TABLE users")
+        lacks("the case", read("case.sql")?, "RENAME")
+        want("the case", shown("case.sql")?, "NOT NULL constraint failed: u2.name")
+    }
+}
+
+test "a COMMIT of the file's own has to fail for the same key" {
+    provide { std.sys.Host } {
+        // 50 orders lose their status, and no ticket does
+        let sql = "CREATE TABLE status(id INTEGER PRIMARY KEY); CREATE TABLE used(status_id INTEGER); CREATE TABLE tickets(id INTEGER PRIMARY KEY, status_id INTEGER REFERENCES status(id)); CREATE TABLE orders(id INTEGER PRIMARY KEY, status_id INTEGER REFERENCES status(id)); ${upto(10)} INSERT INTO status SELECT i FROM n; ${upto(5)} INSERT INTO used SELECT i FROM n; ${upto(100)} INSERT INTO tickets SELECT i, 1 + i % 5 FROM n; ${upto(100)} INSERT INTO orders SELECT i, 1 + i % 10 FROM n;"
+        let r = migrate(sql, "-- +goose NO TRANSACTION\n-- +goose Up\nBEGIN;\nPRAGMA defer_foreign_keys=ON;\nDELETE FROM status WHERE id NOT IN (SELECT status_id FROM used);\nCOMMIT;\n", "")?
+        ended(r, 1)
+        holds("where", line(r, "Where"), "statement 4, COMMIT, because of statement 3, DELETE FROM status")
+        holds("the case", read("case.sql")?, "CREATE TABLE orders")
+        lacks("the case", read("case.sql")?, "CREATE TABLE tickets")
+    }
+}
+
+test "a COMMIT is not blamed on a statement that a later one made good" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE products(id INTEGER PRIMARY KEY); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id)); CREATE TABLE items(id INTEGER PRIMARY KEY, product_id INTEGER REFERENCES products(id)); ${upto(10)} INSERT INTO users SELECT i FROM n; ${upto(10)} INSERT INTO products SELECT i FROM n; ${upto(50)} INSERT INTO orders SELECT i, 1 + i % 10 FROM n; ${upto(50)} INSERT INTO items SELECT i, 1 + i % 10 FROM n;"
+        let r = migrate(sql, "PRAGMA defer_foreign_keys=ON;\nUPDATE users SET id = id + 1000;\nUPDATE products SET id = id + 1000;\nUPDATE orders SET user_id = user_id + 1000;\n", "")?
+        ended(r, 1)
+        want("where", line(r, "Where"), "COMMIT, because of statement 3, UPDATE products SET id = id + 1000")
+        want("size", size(r), "2/2/2")
+    }
+}
+
+test "full-text triggers that the migration makes itself are no obstacle" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, slug TEXT); CREATE VIRTUAL TABLE pf USING fts5(title, content='posts', content_rowid='id'); ${upto(200)} INSERT INTO posts SELECT i, ' SECRET' || i, 's' || (i % 190) FROM n; INSERT INTO pf(pf) VALUES('rebuild');"
+        let r = migrate(sql, "CREATE TRIGGER au AFTER UPDATE ON posts BEGIN INSERT INTO pf(pf, rowid, title) VALUES('delete', old.id, old.title); INSERT INTO pf(rowid, title) VALUES(new.id, new.title); END;\nUPDATE posts SET title = trim(title);\nCREATE UNIQUE INDEX by_slug ON posts(slug);\n", "")?
+        ended(r, 1)
+        want("size", size(r), "1/2/2")
+    }
+}
+
+test "statements that changed nothing that matters go" {
+    provide { std.sys.Host } {
+        // no order has a coupon, so the DROP takes no row along
+        let shop = "CREATE TABLE coupons(id INTEGER PRIMARY KEY, code TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, number TEXT, price INTEGER, coupon_id INTEGER REFERENCES coupons(id) ON DELETE SET NULL); ${upto(10)} INSERT INTO coupons SELECT i, 'SECRET' || i FROM n; ${upto(200)} INSERT INTO orders SELECT i, 'n' || (i % 190), i * 100, NULL FROM n; INSERT INTO orders VALUES(201, 'x', 5, NULL);"
+        let coupons = "CREATE TABLE c2(id INTEGER PRIMARY KEY, code TEXT NOT NULL);\nINSERT INTO c2 SELECT * FROM coupons;\nDROP TABLE coupons;\nALTER TABLE c2 RENAME TO coupons;\n"
+        let r = migrate(shop, "${coupons}CREATE UNIQUE INDEX by_number ON orders(number);\n", "")?
+        ended(r, 1)
+        want("size", size(r), "1/2/1")
+        put("m.sql", "UPDATE orders SET price = price / 100;\n$coupons")?
+        let c = check(shop, "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'price of zero' FROM orders WHERE price = 0 LIMIT 1\"\n", "--migration m.sql --match 'price of zero'")?
+        ended(c, 1)
+        want("size with a command", size(c), "1/1/1")
+        // a trigger that only reads a table doesn't change it
+        let read = "CREATE TABLE settings(id INTEGER PRIMARY KEY, name TEXT, value TEXT); CREATE TABLE orders(id INTEGER PRIMARY KEY, total INTEGER); CREATE TABLE audit(id INTEGER PRIMARY KEY, who TEXT, order_id INTEGER); CREATE TRIGGER t AFTER UPDATE ON orders BEGIN INSERT INTO audit(who, order_id) SELECT value, new.id FROM settings WHERE id = 1; END; INSERT INTO settings VALUES(1, 'who', 'SECRET'), (2, 'same', 'x'), (3, 'same', 'y'); ${upto(50)} INSERT INTO orders SELECT i, i FROM n;"
+        let t = migrate(read, "UPDATE orders SET total = total * 100;\nCREATE UNIQUE INDEX by_name ON settings(name);\n", "")?
+        ended(t, 1)
+        want("size with a reading trigger", size(t), "1/2/1")
+    }
+}
+
+test "a row that is added to the new table does not take the blame for lost ones" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, active INTEGER); ${upto(100)} INSERT INTO users SELECT i, 'SECRET' || i, i % 3 FROM n;", "CREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT, active INTEGER);\nINSERT INTO u2 SELECT * FROM users WHERE active > 0;\nINSERT INTO u2 VALUES(9999, 'system', 1);\nDROP TABLE users;\nALTER TABLE u2 RENAME TO users;\n", "")?
+        ended(r, 1)
+        want("where", line(r, "Where"), "statement 2, INSERT INTO u2 SELECT * FROM users WHERE active > 0")
+        want("size", size(r), "1/1/4")
+    }
+}
+
+test "quiet runs that end differently give no all-clear" {
+    provide { std.sys.Host } {
+        put("n", "0")?
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);", "n=$$(( $$(cat n) + 1 )); echo $$n > n; [ $$n = 2 ] && exit 1; exit 0\n", "--match bug")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive: 3 runs did not agree")
+    }
+}
+
+test "links that the copy of a rebuild mixed up are blamed on the copy" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), total INTEGER); ${upto(10)} INSERT INTO users SELECT i FROM n; ${upto(50)} INSERT INTO orders SELECT i, 1 + i % 10, 1000 + i FROM n;", "CREATE TABLE o2(id INTEGER PRIMARY KEY, total INTEGER, user_id INTEGER REFERENCES users(id));\nINSERT INTO o2 SELECT id, user_id, total FROM orders;\nDROP TABLE orders;\nALTER TABLE o2 RENAME TO orders;\n", "--foreign-keys off")?
+        ended(r, 1)
+        holds("where", line(r, "Where"), "statement 2, INSERT INTO o2")
+        holds("the case", shown("case.sql")?, "0 of 1 links from orders(user_id)")
+    }
+}
+
+test "generated columns go too" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY, first TEXT, last TEXT, email TEXT, whole TEXT AS (first || ' ' || last) STORED, short TEXT AS (substr(first, 1, 1))); ${upto(50)} INSERT INTO users(id, first, last, email) SELECT i, 'SECRET', 'SECRET', 'e' || (i % 45) FROM n;", "CREATE UNIQUE INDEX by_email ON users(email);\n", "")?
+        ended(r, 1)
+        for column in ["whole", "short", "first", "last"] { lacks("the case", read("case.sql")?, column) }
+    }
+}
+
+test "with a command and no bug the report still lists what the migration drops" {
+    provide { std.sys.Host } {
+        put("m.sql", "DROP TABLE old;\n")?
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); CREATE TABLE old(id INTEGER PRIMARY KEY); ${upto(300)} INSERT INTO old SELECT i FROM n;", "exit 0\n", "--migration m.sql --match bug")?
+        ended(r, 0)
+        holds("report", r.out, "No problem found")
+        want("gone", line(r, "Gone"), "table old (300 rows)")
+    }
+}
