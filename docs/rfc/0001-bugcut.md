@@ -398,7 +398,6 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
 ## Limits
 
 - Not tested: Intel Macs and Windows.
-- Not tested yet: macOS 15 and 26, and x86_64 Linux on a real machine. GitHub's standard runners have all three. This line goes when the tests have passed there.
 - With `--migration`, SQLite 3.55.0 runs the statements and not the version in your app. A bug that needs that version needs `--check`.
 - bugcut doesn't have the functions, collations and modules that only your app or an extension brings. If the schema needs one, bugcut exits with 2 and names it. If the migration calls one, the report says that the migration fails with `no such function`.
 - A case runs only where its SQL runs. `DELETE … LIMIT`, for example, works in Apple's `sqlite3` and not in Homebrew's. One that edits `sqlite_schema` by hand works in Homebrew's only after `.dbconfig defensive off`.
