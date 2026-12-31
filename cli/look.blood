@@ -85,6 +85,7 @@ pub fn tables(db: sqlite.Db) -> Vec<Table> needs { sqlite.Lib } fails { sqlite.E
 }
 
 fn rows_of(db: sqlite.Db, table: str) -> Option<u64> needs { sqlite.Lib } { number(db, "SELECT count(*) FROM main.${ident(table)}") }
+fn filled_at(db: sqlite.Db, table: str) -> Option<u64> needs { sqlite.Lib } { if rows_of(db, table) is .Some(n) { .Some(n + 1) } else { .None } }
 pub fn count(db: sqlite.Db, table: str) -> u64 needs { sqlite.Lib } { rows_of(db, table) ?? 0 }
 
 /// The columns that an INSERT can fill: generated ones are left out.
@@ -279,12 +280,13 @@ fn failing_keys(db: sqlite.Db, steps: Vec<Step>, at: u64, start: Vec<(str, u64)>
 fn added(before: Vec<(str, u64)>, now: Vec<(str, u64)>) -> Vec<str> { now.filter { n => !(before.any { b => b.0 == n.0 && b.1 >= n.1 }) }.map { n => n.0.clone() } }
 
 /// Where a table is while a migration runs, and how well it does there: a rebuild moves it to a table of another name. For lost rows
-/// the values are its rows, for lost links the score of the link.
+/// the value is their number plus one, for lost links the score of the link. So 0 is a link that points nowhere.
 struct Trail {
     names: Vec<str>
     /// The value under each name; none: there is no such table.
     now: Vec<Option<u64>>
-    /// The statement that last made each value smaller, or filled that table from another one of these.
+    /// The statement that last made each value smaller, that filled this table from another one of these, or that made it with a key
+    /// that points nowhere.
     since: Vec<u64>
     /// The statement after which something was missing for good; 0: nothing is.
     at: u64
@@ -300,13 +302,21 @@ fn trail_of(table: str, steps: Vec<Step>) -> Trail {
 fn follow_on(mut t: Trail, values: Vec<Option<u64>>, need: u64, s: Step) {
     let moves = moves_rows(s, t.names)
     let best: u64 = 0
+    for i in 0..t.names.len() { if values[i] is .Some(here) { if values[best] is .Some(most) { if here > most { best = i } } else { best = i } } }
+    // Was too little there already? Then the statement that is known for it comes before this one.
+    let short = if t.now[best] is .Some(was) { was < need } else { false }
+    let known = if short { t.since[best] } else { 0 }
     for i in 0..t.names.len() {
-        let less = if t.now[i] is .Some(was) { if values[i] is .Some(is) { is < was } else { true } } else { false }
-        if less || (moves && s.fills == t.names[i]) { t.since[i] = s.n }
+        let changed = match (t.now[i], values[i]) {
+            (.Some(was), .Some(is)) => is < was
+            (.Some(_), .None) => true
+            (.None, .Some(is)) => is == 0
+            (.None, .None) => false
+        }
+        if changed || (moves && s.fills == t.names[i] && values[i] != .Some(0)) { t.since[i] = s.n }
         t.now[i] = values[i]
-        if values[i] is .Some(here) { if values[best] is .Some(most) { if here > most { best = i } } else { best = i } }
     }
-    if (values[best] ?? 0) >= need { t.at = 0 } else if t.at == 0 { t.at = if t.since[best] == 0 { s.n } else { t.since[best] } }
+    if (values[best] ?? 0) >= need { t.at = 0 } else if t.at == 0 { t.at = if known != 0 { known } else if t.since[best] == 0 { s.n } else { t.since[best] } }
 }
 
 /// The statement to blame when something is missing in the end.
@@ -320,7 +330,7 @@ pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> 
     let before = counts(db)?
     let links_before = links(db)?
     let trails: Vec<Trail> = []
-    for b in before { let t = trail_of(b.table, steps); t.now = t.names.map { n => rows_of(db, n) }; trails.push(t) }
+    for b in before { let t = trail_of(b.table, steps); t.now = t.names.map { n => filled_at(db, n) }; trails.push(t) }
     let link_trails: Vec<Trail> = []
     for l in links_before { let t = trail_of(l.child, steps); t.now = t.names.map { n => score_at(links_before, n, l) }; link_trails.push(t) }
     let seen = nothing_seen(match follow { .Tables | .Links => true, .Nothing | .Table { .. } | .Link { .. } => false })
@@ -328,7 +338,7 @@ pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> 
     let bad = migrate(db, steps, mode, false, mut seen) { s =>
         for i in 0..before.len() {
             let wanted = match follow { .Tables => true, .Table { name } => name == before[i].table, .Nothing | .Links | .Link { .. } => false }
-            if wanted { let values = trails[i].names.map { n => rows_of(db, n) }; follow_on(mut trails[i], values, before[i].rows, s) }
+            if wanted { let values = trails[i].names.map { n => filled_at(db, n) }; follow_on(mut trails[i], values, before[i].rows + 1, s) }
         }
         let now: Vec<Link> = match follow { .Links | .Link { .. } => links(db) catch { sqlite.Error { .. } => [] }, .Nothing | .Tables | .Table { .. } => [] }
         for i in 0..links_before.len() {

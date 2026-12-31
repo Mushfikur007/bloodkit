@@ -619,3 +619,35 @@ test "with a command and no bug the report still lists what the migration drops"
         want("gone", line(r, "Gone"), "table old (300 rows)")
     }
 }
+
+// ---- What the random migrations of two judges found.
+
+test "of two statements that lose rows the first one is named" {
+    provide { std.sys.Host } {
+        // the copy skips 10 of 40 comments, and then the DROP takes more of them along
+        let r = migrate("CREATE TABLE comment(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES comment(id) ON DELETE CASCADE); ${upto(40)} INSERT INTO comment SELECT i, nullif(i / 2, 0) FROM n;", "CREATE TABLE c2(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES comment(id) ON DELETE CASCADE);\nINSERT INTO c2 SELECT * FROM comment WHERE id <= 30;\nDROP TABLE comment;\nALTER TABLE c2 RENAME TO comment;\n", "")?
+        ended(r, 1)
+        holds("where", line(r, "Where"), "statement 2, INSERT INTO c2")
+    }
+}
+
+test "a new table whose key points nowhere is blamed on its CREATE TABLE" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE team(id INTEGER PRIMARY KEY); CREATE TABLE person(id INTEGER PRIMARY KEY, team_id INTEGER REFERENCES team(id)); ${upto(5)} INSERT INTO team SELECT i FROM n; ${upto(20)} INSERT INTO person SELECT i, 1 + i % 5 FROM n;", "ALTER TABLE team RENAME TO squad;\nCREATE TABLE p2(id INTEGER PRIMARY KEY, team_id INTEGER REFERENCES team(id));\nINSERT INTO p2 SELECT * FROM person;\nDROP TABLE person;\nALTER TABLE p2 RENAME TO person;\n", "--foreign-keys off")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration leaves person(team_id) pointing at team, which is gone")
+        holds("where", line(r, "Where"), "statement 2, CREATE TABLE p2")
+        want("the case", shown("case.sql")?, "person(team_id) points at team, which is gone")
+    }
+}
+
+test "an error about a missing table keeps every other table that a key names" {
+    provide { std.sys.Host } {
+        // With both parents missing, each version of SQLite names another one.
+        let r = migrate("CREATE TABLE shop(id INTEGER PRIMARY KEY); CREATE TABLE team(id INTEGER PRIMARY KEY); CREATE TABLE person(id INTEGER PRIMARY KEY, shop_id INTEGER REFERENCES shop(id), team_id INTEGER REFERENCES team(id)); INSERT INTO shop VALUES(1); INSERT INTO team VALUES(1); INSERT INTO person VALUES(1, 1, NULL);", "DROP TABLE team;\nINSERT INTO person(id, shop_id, team_id) VALUES(2, 1, 1);\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration fails: no such table: main.team")
+        holds("the case", read("case.sql")?, "CREATE TABLE shop")
+        want("the case", shown("case.sql")?, "no such table: main.team")
+    }
+}

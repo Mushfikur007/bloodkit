@@ -354,10 +354,14 @@ pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<Act>, probe: Probe, 
         let virtual = every.filter { t => t.is_virtual }
         let ordered = virtual.map { t => t.name.clone() }
         ordered.append_move(every.filter { t => !t.is_virtual }.map { t => t.name.clone() })
+        // With several parents missing, each version of SQLite names another one in its error.
+        let named: Vec<(str, str)> = []
+        if probe is .Damage { want, .. } { if want.error.starts_with("no such table: main.") { for t in every { for k in keys(base, t.name)? { named.push((t.name.clone(), k.parent.lower())) } } } }
         cut_runs(ordered.len()) { from, to =>
             // The statements about a table go with it.
             let going = ordered.slice(from, to).map { t => t.lower() }
             let left = without(ordered, from, to)
+            if (named.any { n => left.contains(n.0) && going.contains(n.1) }) { return false }
             if (virtual.any { v => left.contains(v.name) && (names(v.sql).any { w => going.contains(w) }) }) { return false }
             let change = std.text.join(ordered.slice(from, to).map { t => "DROP TABLE ${ident(t)}" }, "; ")
             let on_them = (pieces(base) catch { sqlite.Error { .. } => [] }).filter { p => going.contains(p.table) }
