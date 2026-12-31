@@ -59,7 +59,9 @@ fn work(move j: Job) -> Answer needs { Machine, std.sys.Stdio } {
 
 fn start(a: Args) -> u8 needs { Outside } {
     let ask = asked(a) catch { End { code, why } => { std.sys.Stdio.eprintln("bugcut: $why"); return code } }
-    let room = "${std.sys.temp_dir()}/bugcut-${std.sys.Process.pid()}"
+    // The whole path, so that the command can go to another folder.
+    let temp = std.sys.temp_dir()
+    let room = "${std.sys.Fs.resolve(temp) catch { std.sys.IoError { .. } => temp }}/bugcut-${std.sys.Process.pid()}"
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bugcut: cannot listen for signals"); return 2 } }
     std.sys.Fs.create_dir_mode(room, 448) catch { std.sys.IoError { .. } => { let _ = try std.sys.Signals.close(move signals); std.sys.Stdio.eprintln("bugcut: cannot make the folder $room"); return 2 } }
     let line = std.sync.Shared.new_mutex(Line { db: nobody(), until: 0, late: false, stop: false })
@@ -68,9 +70,10 @@ fn start(a: Args) -> u8 needs { Outside } {
         .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Job { line: unused, .. } = move arg; std.sync.Shared.release_mutex(move unused); Answer { code: 2, out: "", err: "cannot start a thread" } }
     }
     std.sync.Shared.release_mutex(move line)
-    let _ = try std.sys.Signals.close(move signals)
+    // The folder goes first: a further Ctrl-C would end bugcut at once when nobody listens any more.
     leave(room)
-    if !answer.err.is_empty() { std.sys.Stdio.eprintln("bugcut: ${answer.err}") }
+    let _ = try std.sys.Signals.close(move signals)
+    if !answer.err.is_empty() { std.sys.Stdio.eprintln("bugcut: ${flat(answer.err)}") }
     let _ = try std.sys.Stdio.write_out(answer.out)
     answer.code
 }
@@ -96,11 +99,18 @@ fn listen(t: std.sys.Thread<Answer>, signals: std.sys.SignalWatcher, line: std.s
     }
 }
 
-/// Removes the temporary folder. A process that the user's command left behind may put a file back meanwhile.
+/// Removes the temporary folder. The user's command may have locked a folder in there, or have left a process behind that puts a
+/// file back.
 fn leave(room: str) needs { Outside } {
-    for _ in 0..50 {
+    for i in 0..50 {
         let _ = try std.sys.Fs.remove_tree(room)
         if !(std.sys.Fs.exists(room) ?? false) { return }
+        if i % 10 == 0 {
+            let unlock = std.sys.command("/bin/chmod")
+            unlock.args = ["-R", "u+rwx", room.clone()]
+            let _ = try std.sys.Process.run_status(unlock)
+        }
         std.sys.Clock.sleep(std.time.millis(10))
     }
+    std.sys.Stdio.eprintln("bugcut: could not delete $room. It holds a copy of your data")
 }

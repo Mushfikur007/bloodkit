@@ -41,11 +41,14 @@ pub fn sql_of(b: Before) -> str {
     let out = b.stamp.clone()
     for g in b.grids {
         out.push("${g.sql};\n")
-        for r in g.rows { out.push("INSERT INTO ${ident(g.table)}(${std.text.join(g.cols.map { c => ident(c) }, ", ")}) VALUES (${std.text.join(r, ", ")});\n") }
+        for r in g.rows { out.push("INSERT INTO ${ident(g.table)}(${std.text.join(g.cols.map { c => ident(c) }, ", ")}) VALUES (${std.text.join(r.map { v => spelled(v) }, ", ")});\n") }
     }
     for p in b.pieces { out.push("$p;\n") }
     out
 }
+
+/// A value the way it survives the sqlite3 shell, which drops a carriage return in front of a line break, also inside quotes.
+fn spelled(literal: str) -> str { if literal.starts_with("'") { literal.replace("\r", "'||char(13)||'") } else { literal.clone() } }
 
 /// A made-up value. Plain: 1, 2, 3 or 'a', 'b', 'c'. Shaped: with the length, sign and punctuation of the real one.
 pub fn stand_in(literal: str, k: u64, shaped: bool) -> str {

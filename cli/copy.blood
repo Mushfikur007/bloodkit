@@ -37,17 +37,21 @@ pub fn copy_original(run: Run, given: str, to: str) -> sqlite.Db needs { Machine
     if exists("$path$side") != (ends.len() == 2) { fail End { code: 2, why: "the database changed while it was being copied" } }
     try {
         let db = sqlite.open(to)?
-        for r in sqlite.query(db, "PRAGMA quick_check")? {
-            // Only damage to the file itself counts. A NULL in a NOT NULL column or a full-text index that lags behind its
-            // table is how the original is, and may be the bug.
-            if r[0].contains("*** in database") { fail End { code: 2, why: "the database is damaged: ${r[0].split("\n")[0]}" } }
-        }
+        let bad = damage(db)?
+        if !bad.is_empty() { fail End { code: 2, why: trouble(given, bad, 11) } }
         let _ = sqlite.query(db, "PRAGMA journal_mode=DELETE")?
         db
     } catch {
         sqlite.Error { message, code } => fail End { code: 2, why: trouble(given, message, code) }
         _ => ?
     }
+}
+
+/// What is wrong with the file itself, or "". A NULL in a NOT NULL column or a full-text index that lags behind its table is how the
+/// original is, and may be the bug.
+pub fn damage(db: sqlite.Db) -> str needs { sqlite.Lib } fails { sqlite.Error } {
+    for r in sqlite.query(db, "PRAGMA quick_check")? { if r[0].contains("*** in database") { return r[0].split("\n")[0].clone() } }
+    ""
 }
 
 /// SQLite's own message for a database, with the damaged ones in plain words. 11 is a damaged file.

@@ -30,6 +30,10 @@ pub struct Outcome {
     pub error: str
     /// The statement that failed; 0 is the COMMIT at the end.
     pub at: u64
+    /// The foreign keys that failed, when the message is about one: it names none.
+    pub keys: Vec<str>
+    /// When the COMMIT fails for a key: the statement since which it would have. Otherwise 0.
+    pub owed: u64
     /// The one to chase comes first.
     pub losses: Vec<Loss>
     pub broken: Vec<Broken>
@@ -37,18 +41,25 @@ pub struct Outcome {
     pub seen: Seen
 }
 
+/// A statement that changed rows, and so may be a repair. `tables` are those whose rows it changed, also through triggers and
+/// foreign keys. A PRAGMA that took effect has none.
+pub struct Act { pub n: u64, pub tables: Vec<str> }
+
 /// What was there while a migration ran.
 pub struct Seen {
+    /// The names and the acts are wanted. A try can do without, and saves a look at the whole schema after every statement.
+    pub wanted: bool
     /// Every table and column name in small letters.
     pub names: Vec<str>
     /// Every column as "table<tab>column".
     pub columns: Vec<str>
     pub sqls: Vec<str>
-    /// The statements that changed rows or a setting.
-    pub acted: Vec<u64>
+    pub acted: Vec<Act>
+    /// The statement since which a COMMIT would fail for a foreign key; 0: it wouldn't.
+    pub owed: u64
 }
 
-pub fn nothing_seen() -> Seen { Seen { names: [], columns: [], sqls: [], acted: [] } }
+pub fn nothing_seen(wanted: bool) -> Seen { Seen { wanted, names: [], columns: [], sqls: [], acted: [], owed: 0 } }
 
 pub fn ident(name: str) -> str { let n = name.replace("\"", "\"\""); "\"$n\"" }
 pub fn text(s: str) -> str { let n = s.replace("'", "''"); "'$n'" }
@@ -60,17 +71,19 @@ pub fn number(db: sqlite.Db, sql: str) -> Option<u64> needs { sqlite.Lib } {
     .Some(std.num.parse_u64(rows[0][0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
 }
 
-/// The tables in the order they were made. The tables behind a virtual table aren't listed.
+/// The tables in the order they were made, virtual ones last: they can read from the others. The tables behind a virtual
+/// table aren't listed.
 pub fn tables(db: sqlite.Db) -> Vec<Table> needs { sqlite.Lib } fails { sqlite.Error } {
-    let rows = sqlite.query(db, "SELECT s.name, s.sql, l.type FROM sqlite_schema s JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name WHERE s.type='table' AND l.type IN ('table','virtual') AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY s.rowid")?
+    let rows = sqlite.query(db, "SELECT s.name, s.sql, l.type FROM sqlite_schema s JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name WHERE s.type='table' AND l.type IN ('table','virtual') AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY l.type='virtual', s.rowid")?
     rows.map { r => Table { name: r[0].clone(), sql: r[1].clone(), is_virtual: r[2] == "virtual" } }
 }
 
-pub fn count(db: sqlite.Db, table: str) -> u64 needs { sqlite.Lib } { number(db, "SELECT count(*) FROM ${ident(table)}") ?? 0 }
+fn rows_of(db: sqlite.Db, table: str) -> Option<u64> needs { sqlite.Lib } { number(db, "SELECT count(*) FROM main.${ident(table)}") }
+pub fn count(db: sqlite.Db, table: str) -> u64 needs { sqlite.Lib } { rows_of(db, table) ?? 0 }
 
 /// The columns that an INSERT can fill: generated ones are left out.
 pub fn columns(db: sqlite.Db, table: str) -> Vec<str> needs { sqlite.Lib } {
-    (sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)})") catch { sqlite.Error { .. } => return [] }).map { r => r[0].clone() }
+    (sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)}, 'main')") catch { sqlite.Error { .. } => return [] }).map { r => r[0].clone() }
 }
 
 fn counts(db: sqlite.Db) -> Vec<Count> needs { sqlite.Lib } fails { sqlite.Error } { tables(db)?.map { t => Count { table: t.name.clone(), rows: count(db, t.name) } } }
@@ -78,9 +91,19 @@ fn counts(db: sqlite.Db) -> Vec<Count> needs { sqlite.Lib } fails { sqlite.Error
 fn links(db: sqlite.Db) -> Vec<Link> needs { sqlite.Lib } fails { sqlite.Error } {
     let out: Vec<Link> = []
     for t in tables(db)? {
-        for k in keys(db, t.name)? {
+        let ks = keys(db, t.name)?
+        if ks.len() == 0 { continue }
+        // SQLite's own check says who misses a parent. It refuses a table with a key that it can't follow, and then the rows are
+        // compared here.
+        let missing: Option<Vec<Vec<str>>> = try { .Some(sqlite.query(db, "SELECT fkid, count(*) FROM pragma_foreign_key_check(${text(t.name)}, 'main') GROUP BY fkid")?) } catch { sqlite.Error { .. } => .None }
+        for k in ks {
             let adrift = !has_table(db, k.parent)
-            let rows = if adrift { 0 } else { number(db, "SELECT count(*) FROM ${ident(t.name)} c WHERE EXISTS (SELECT 1 FROM ${ident(k.parent)} p WHERE ${meets(k)})") ?? 0 }
+            let from = "SELECT count(*) FROM main.${ident(t.name)} c WHERE"
+            let rows: u64 = if adrift { 0 } else if missing is .Some(m) {
+                let lost = m.fold(0u64) { n, r => if r[0] == "${k.id}" { std.num.parse_u64(r[1]) ?? 0 } else { n } }
+                let all = number(db, "$from ${filled(k)}") ?? 0
+                if all > lost { all - lost } else { 0 }
+            } else { number(db, "$from EXISTS (SELECT 1 FROM main.${ident(k.parent)} p WHERE ${meets(k)})") ?? 0 }
             out.push(Link { child: t.name.clone(), key: k.clone(), rows, adrift })
         }
     }
@@ -128,11 +151,54 @@ fn settings(db: sqlite.Db) -> str needs { sqlite.Lib } {
     out
 }
 
-/// Runs the migration the way its tool would. `each` hears of every statement that worked.
-/// Answers the message and the number of the statement that failed.
-fn migrate(db: sqlite.Db, steps: Vec<Step>, mode: Mode, mut seen: Seen, each: (Step) -> ()) -> Option<(str, u64)> needs { sqlite.Lib } fails { sqlite.Error } {
-    look_around(db, mut seen)
-    seen.sqls = sqlite.query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")?.map { r => r[0].clone() }
+/// The tables whose rows can change together with those of `table`: through foreign keys that do something, and through triggers.
+/// A DROP TABLE fires none of its own (`fires`).
+fn reached(db: sqlite.Db, table: str, fires: bool) -> Vec<str> needs { sqlite.Lib } {
+    let all = (tables(db) catch { sqlite.Error { .. } => [] }).map { t => t.name.lower() }
+    let out: Vec<str> = [table.clone()]
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i].clone()
+        if i > 0 || fires {
+            for r in sqlite.query(db, "SELECT sql FROM sqlite_schema WHERE type='trigger' AND lower(tbl_name)=${text(t)}") catch { sqlite.Error { .. } => [] } {
+                for w in names(r[0]) { if all.contains(w) && !out.contains(w) { out.push(w.clone()) } }
+            }
+        }
+        for c in all {
+            if out.contains(c) { continue }
+            let acts = number(db, "SELECT count(*) FROM pragma_foreign_key_list(${text(c)}, 'main') WHERE lower(\"table\")=${text(t)} AND (on_delete NOT IN ('NO ACTION','RESTRICT') OR on_update NOT IN ('NO ACTION','RESTRICT'))") ?? 0
+            if acts > 0 { out.push(c.clone()) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Did this statement change rows or a setting? `was` holds the settings before it, `total` the count of changes, and `taken` the
+/// tables that a DROP TABLE takes rows from.
+fn act_of(db: sqlite.Db, s: Step, was: str, total: u64, taken: Vec<str>) -> Option<Act> needs { sqlite.Lib } {
+    // SQLite can't say what case_sensitive_like is set to, so that one always counts.
+    if s.pragma { return if settings(db) != was || s.words.contains("case_sensitive_like") { .Some(Act { n: s.n, tables: [] }) } else { .None } }
+    if taken.len() > 0 { return .Some(Act { n: s.n, tables: taken.clone() }) }
+    if s.fills.is_empty() { return .None }
+    // CREATE TABLE AS doesn't count its rows.
+    if !s.makes.is_empty() { return .Some(Act { n: s.n, tables: [s.fills.clone()] }) }
+    let own = number(db, "SELECT changes()") ?? 0
+    // More changes than its own: triggers or foreign keys changed others.
+    if (number(db, "SELECT total_changes()") ?? 0) > total + own { return .Some(Act { n: s.n, tables: reached(db, s.fills, true) }) }
+    if own > 0 { .Some(Act { n: s.n, tables: [s.fills.clone()] }) } else { .None }
+}
+
+pub const OPEN: str = "the migration begins a transaction and never commits it"
+
+/// Runs the migration the way its tool would. `each` hears of every statement that worked. With `part` the migration goes on
+/// after these statements. Answers the message and the number of the statement that failed.
+fn migrate(db: sqlite.Db, steps: Vec<Step>, mode: Mode, part: bool, mut seen: Seen, each: (Step) -> ()) -> Option<(str, u64)> needs { sqlite.Lib } fails { sqlite.Error } {
+    let looking = seen.wanted || !mode.names_only
+    if looking {
+        look_around(db, mut seen)
+        seen.sqls = sqlite.query(db, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")?.map { r => r[0].clone() }
+    }
     sqlite.let_attach(db, false)
     if mode.names_only { sqlite.names_only(db) }
     let _ = sqlite.query(db, "PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=${if mode.foreign_keys { "ON" } else { "OFF" }}")?
@@ -141,18 +207,65 @@ fn migrate(db: sqlite.Db, steps: Vec<Step>, mode: Mode, mut seen: Seen, each: (S
         // VACUUM opens a second file of its own, so ATTACH is allowed for exactly that long.
         let vacuum = s.words.len() > 0 && s.words[0] == "vacuum"
         if vacuum { sqlite.let_attach(db, true) }
-        let was = if s.pragma { settings(db) } else { "" }
+        let was = if seen.wanted && s.pragma { settings(db) } else { "" }
+        let total = if seen.wanted { number(db, "SELECT total_changes()") ?? 0 } else { 0 }
+        let taken: Vec<str> = if seen.wanted && !s.drops.is_empty() && number(db, "PRAGMA foreign_keys") == .Some(1) { reached(db, s.drops, false).filter { t => t != s.drops } } else { [] }
         let why: str = try { let _ = sqlite.query(db, s.sql)?; "" } catch { sqlite.Error { message, .. } => message }
         if vacuum { sqlite.let_attach(db, false) }
         if !why.is_empty() { return .Some((why, s.n)) }
-        // CREATE TABLE AS doesn't count its rows. SQLite can't say what case_sensitive_like is set to, so that one always counts.
-        let acted = if s.pragma { settings(db) != was || s.words.contains("case_sensitive_like") } else { !s.fills.is_empty() && (!s.makes.is_empty() || (number(db, "SELECT changes()") ?? 0) > 0) }
-        if acted { seen.acted.push(s.n) }
-        look_around(db, mut seen)
+        if seen.wanted { if act_of(db, s, was, total, taken) is .Some(a) { seen.acted.push(a.clone()) } }
+        if looking { look_around(db, mut seen) }
+        seen.owed = if !sqlite.owes(db) { 0 } else if seen.owed == 0 { s.n } else { seen.owed }
         each(s)
     }
-    if !mode.one { return .None }
-    try { let _ = sqlite.query(db, "COMMIT")?; .None } catch { sqlite.Error { message, .. } => .Some((message, 0)) }
+    // A transaction that the file leaves open is rolled back when its tool closes the database. Half way it is committed, or
+    // nobody else could look.
+    let last = if mode.one || part { "COMMIT" } else { "ROLLBACK" }
+    let open = try { let _ = sqlite.query(db, last)?; true } catch { sqlite.Error { message, .. } => if !mode.one && message.contains("no transaction is active") { false } else { return .Some((message, 0)) } }
+    if open && last == "ROLLBACK" { .Some((OPEN, 0)) } else { .None }
+}
+
+/// The foreign keys that made this statement fail (0: the COMMIT). SQLite names none. So the statement runs once more with the
+/// check put off, and then SQLite can say who misses a parent now and didn't before.
+fn failing_keys(db: sqlite.Db, steps: Vec<Step>, at: u64) -> Vec<str> needs { sqlite.Lib } {
+    try {
+        if at == 0 {
+            let now = broken_by_link(db)?
+            let _ = sqlite.query(db, "ROLLBACK")?
+            return added(broken_by_link(db)?, now)
+        }
+        let before = broken_by_link(db)?
+        let _ = sqlite.query(db, "BEGIN") catch { sqlite.Error { .. } => [] }   // one may be open already
+        let _ = sqlite.query(db, "PRAGMA defer_foreign_keys=ON")?
+        for s in steps { if s.n == at { let _ = sqlite.query(db, s.sql)? } }
+        added(before, broken_by_link(db)?)
+    } catch { sqlite.Error { .. } => ["unknown"] }   // ON DELETE RESTRICT can't be put off
+}
+
+fn added(before: Vec<(str, u64)>, now: Vec<(str, u64)>) -> Vec<str> { now.filter { n => !(before.any { b => b.0 == n.0 && b.1 >= n.1 }) }.map { n => n.0.clone() } }
+
+/// Where the rows of a table are while a migration runs: a rebuild moves them to a table of another name.
+struct Trail {
+    names: Vec<str>
+    /// How many rows are under each name; none: there is no such table.
+    rows: Vec<Option<u64>>
+    /// The statement that last filled each table or changed its number of rows.
+    since: Vec<u64>
+    /// The statement after which rows were missing for good; 0: none are.
+    at: u64
+}
+
+/// Counts again after statement `n`. When rows are missing for the first time, the statement that last changed the table with the
+/// most rows is to blame: in a rebuild that is the one that filled the new table, and not the DROP that follows.
+fn follow_rows(db: sqlite.Db, mut t: Trail, need: u64, s: Step) needs { sqlite.Lib } {
+    let best: u64 = 0
+    for i in 0..t.names.len() {
+        let now = rows_of(db, t.names[i])
+        // An INSERT OR IGNORE that skips every row fills a table too.
+        if now != t.rows[i] || (s.fills == t.names[i] && adds_rows(s)) { t.rows[i] = now; t.since[i] = s.n }
+        if t.rows[i] is .Some(here) { if t.rows[best] is .Some(most) { if here > most { best = i } } else { best = i } }
+    }
+    if (t.rows[best] ?? 0) >= need { t.at = 0 } else if t.at == 0 { t.at = if t.since[best] == 0 { s.n } else { t.since[best] } }
 }
 
 /// What to count after every statement: that finds the one to blame, and costs one count each.
@@ -162,13 +275,17 @@ pub enum Follow { Nothing, Tables, Links, Table { name: str }, Link { link: Link
 pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> Outcome needs { sqlite.Lib } fails { sqlite.Error } {
     let before = counts(db)?
     let links_before = links(db)?
-    let blame: Vec<u64> = before.map { _ => 0u64 }
+    let trails: Vec<Trail> = []
+    for b in before {
+        let known = all_names([b.table.lower()], steps)
+        trails.push(Trail { rows: known.map { k => rows_of(db, k) }, since: known.map { _ => 0u64 }, names: known, at: 0 })
+    }
     let link_blame: Vec<u64> = links_before.map { _ => 0u64 }
-    let seen = nothing_seen()
-    let bad = migrate(db, steps, mode, mut seen) { s =>
+    let seen = nothing_seen(match follow { .Tables | .Links => true, .Nothing | .Table { .. } | .Link { .. } => false })
+    let bad = migrate(db, steps, mode, false, mut seen) { s =>
         for i in 0..before.len() {
             let wanted = match follow { .Tables => true, .Table { name } => name == before[i].table, .Nothing | .Links | .Link { .. } => false }
-            if wanted { blame[i] = if count(db, before[i].table) >= before[i].rows { 0 } else if blame[i] == 0 { s.n } else { blame[i] } }
+            if wanted { follow_rows(db, mut trails[i], before[i].rows, s) }
         }
         let now: Vec<Link> = match follow { .Links | .Link { .. } => links(db) catch { sqlite.Error { .. } => [] }, .Nothing | .Tables | .Table { .. } => [] }
         for i in 0..links_before.len() {
@@ -179,14 +296,17 @@ pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> 
             link_blame[i] = if fine { 0 } else if link_blame[i] == 0 { s.n } else { link_blame[i] }
         }
     }?
-    if bad is .Some(b) { return Outcome { error: b.0.clone(), at: b.1, losses: [], broken: [], gone: [], seen } }
+    if bad is .Some(b) {
+        let which: Vec<str> = if b.0 == "FOREIGN KEY constraint failed" { failing_keys(db, steps, b.1) } else { [] }
+        return Outcome { error: b.0.clone(), at: b.1, keys: which, owed: if b.1 == 0 { seen.owed } else { 0 }, losses: [], broken: [], gone: [], seen }
+    }
     let after = counts(db)?
     let losses: Vec<Loss> = []
     let gone: Vec<str> = []
     for i in 0..before.len() {
         let b = before[i]
         match (after.find_index { a => alike(a.table, b.table) }) {
-            .Some(k) => if after[k].rows < b.rows { losses.push(Loss { table: b.table.clone(), before: b.rows, after: after[k].rows, at: filler(steps, b.table.lower(), blame[i]) }) }
+            .Some(k) => if after[k].rows < b.rows { losses.push(Loss { table: b.table.clone(), before: b.rows, after: after[k].rows, at: if trails[i].at != 0 { trails[i].at } else { trails[i].since[0] } }) }
             .None => gone.push(b.table.clone())
         }
     }
@@ -204,26 +324,13 @@ pub fn rehearse(db: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow) -> 
     // The one to chase comes first: the earliest statement that did damage.
     for i in 1..losses.len() { if losses[i].at < losses[0].at { let first = losses[i].clone(); losses[i] = losses[0].clone(); losses[0] = first } }
     for i in 1..broken.len() { if broken[i].at < broken[0].at { let first = broken[i].clone(); broken[i] = broken[0].clone(); broken[0] = first } }
-    Outcome { error: "", at: 0, losses, broken, gone, seen }
+    Outcome { error: "", at: 0, keys: [], owed: 0, losses, broken, gone, seen }
 }
 
-/// In a rebuild the old table is dropped and a new one takes its name. When rows are missing then, the statement that filled
-/// the new table is to blame, and not the DROP.
-fn filler(steps: Vec<Step>, table: str, at: u64) -> u64 {
-    if !(steps.any { s => s.n == at && s.drops == table }) { return at }
-    for r in steps {
-        if r.n <= at || r.renames.1 != table { continue }
-        let last = at
-        for s in steps { if s.n < r.n && s.fills == r.renames.0 && s.words[0] != "update" { last = s.n } }
-        return last
-    }
-    at
-}
-
-/// The same problem: the same statement fails the same way or damages the same table or link, and every other table that
+/// The same problem: the same statement fails the same way, with a foreign key error because of the same key, or it damages the same table or link, and every other table that
 /// is left ends the way it did in the full run.
 pub fn same(want: Outcome, got: Outcome) -> bool {
-    if !want.error.is_empty() || !got.error.is_empty() { return want.error == got.error && want.at == got.at }
+    if !want.error.is_empty() || !got.error.is_empty() { return want.error == got.error && want.at == got.at && want.owed == got.owed && got.keys.is_empty() == want.keys.is_empty() && got.keys.all { k => want.keys.contains(k) } }
     let shown = if want.losses.len() > 0 { got.losses.any { l => l.table == want.losses[0].table && l.at == want.losses[0].at } } else { got.broken.any { b => same_link(b.link, want.broken[0].link) && b.adrift == want.broken[0].adrift && b.at == want.broken[0].at } }
     shown && got.losses.all { l => want.losses.any { w => w.table == l.table } }
         && got.broken.all { b => want.broken.any { w => same_link(w.link, b.link) } }
@@ -252,7 +359,7 @@ pub fn changes(db: sqlite.Db, old: str, losses: Vec<Loss>) -> Changes needs { sq
         if now is .Some(k) { if news[k].is_virtual { continue } }
         // Every column of both, with its place in the primary key.
         let was = sqlite.query(db, "SELECT name, pk FROM pragma_table_xinfo(${text(t)}, 'old') ORDER BY cid")?
-        let is = sqlite.query(db, "SELECT name FROM pragma_table_xinfo(${text(t)}, 'main') ORDER BY cid")?
+        let is = sqlite.query(db, "SELECT name, pk FROM pragma_table_xinfo(${text(t)}, 'main') ORDER BY cid")?
         for c in was { if !(is.any { n => alike(n[0], c[0]) }) { columns_gone.push("column $t.${c[0]}") } }
         for c in is { if !(was.any { o => alike(o[0], c[0]) }) { columns_fresh.push("column $t.${c[0]}") } }
         let key = was.filter { c => c[1] != "0" }.map { c => c[0].clone() }
@@ -268,6 +375,11 @@ pub fn changes(db: sqlite.Db, old: str, losses: Vec<Loss>) -> Changes needs { sq
             let r = sqlite.query(db, "SELECT count(*)${std.text.join(sums, "")} FROM old.${ident(t)} o JOIN main.${ident(t)} n ON $on")?[0].clone()
             met = std.num.parse_u64(r[0]) ?? 0
             for i in 0..some.len() { let n = std.num.parse_u64(r[i + 1]) ?? 0; if n > 0 { out.values.push("$t.${some[i]} (${counted(n, "row")})") } }
+        }
+        // Without its key in the new table a row can be there twice and stand in for one that is gone.
+        let keyed = is.filter { n => n[1] != "0" }
+        if keyed.len() != key.len() || !(key.all { k => keyed.any { n => alike(n[0], k) } }) {
+            met = number(db, "SELECT count(*) FROM (SELECT DISTINCT ${std.text.join(key.map { k => "o.${ident(k)}" }, ", ")} FROM old.${ident(t)} o JOIN main.${ident(t)} n ON $on)") ?? met
         }
         // A NULL in a key matches nothing, not even itself, so such a row says nothing.
         rows = number(db, "SELECT count(*) FROM old.${ident(t)} WHERE ${std.text.join(key.map { k => "${ident(k)} IS NOT NULL" }, " AND ")}") ?? rows

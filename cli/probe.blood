@@ -20,8 +20,8 @@ pub struct Guard {
     pub there: u64
 }
 
-/// What one run of the command said. `loud`: it wrote to stderr.
-pub enum Said { Shown { end: std.sys.Exit }, Quiet { end: std.sys.Exit, loud: bool }, Late }
+/// What one run of the command said. `err` is what it wrote to stderr.
+pub enum Said { Shown { end: std.sys.Exit }, Quiet { end: std.sys.Exit, err: str }, Late }
 
 /// Does the problem show at the end of the migration, and does the command say at every earlier point what it has to?
 /// `place` puts a fresh copy at `run.room/work.db`.
@@ -51,7 +51,7 @@ fn shows(steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine }
             bad
         }
         .Command { command, end, mode, full, .. } => {
-            let seen = nothing_seen()
+            let seen = nothing_seen(false)
             if !(apply(steps, mode, false, mut seen, mut run).is_empty()) || (!mode.names_only && turned_to_text(full, seen, steps)) { return false }
             match ask(command, mut run) { .Shown { end: now } => now == end, .Quiet { .. } => false, .Late => { run.late += 1; false } }
         }
@@ -71,12 +71,12 @@ fn points(steps: Vec<Step>, g: Guard) -> Vec<Point> {
 /// Does the command say at this point what it has to? Looks at the file at `run.room/work.db` and uses it up.
 pub fn agrees(p: Point, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
     let .Command { command, end, mode, guard: .Some(g), .. } = probe else { return false }
-    let seen = nothing_seen()
+    let seen = nothing_seen(false)
     if !(apply(steps.filter { s => s.n <= p.upto }, mode, true, mut seen, mut run).is_empty()) { return false }
     match ask(command, mut run) {
         .Shown { end: now } => p.there && now == end
         // A command that crashes has not looked, so its silence says nothing. Behind a pipe only stderr tells.
-        .Quiet { end: now, loud } => !p.there && now == g.end && (g.loud || !loud)
+        .Quiet { end: now, err } => !p.there && now == g.end && (g.loud || err.is_empty())
         .Late => { run.late += 1; false }
     }
 }
@@ -88,10 +88,7 @@ pub fn apply(steps: Vec<Step>, mode: Mode, part: bool, mut seen: Seen, mut run: 
     let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { message, .. } => return message }
     busy(run, db, run.limit)
     let why = try {
-        let bad = migrate(db, steps, mode, mut seen) { _ => {} }?
-        // Stopped half way, a file with its own BEGIN has to be committed, or nobody else can look at it.
-        let open = if part && !mode.one && bad is .None { try { let _ = sqlite.query(db, "COMMIT")?; "" } catch { sqlite.Error { message, .. } => message } } else { "" }
-        if bad is .Some(b) { b.0.clone() } else if open.contains("no transaction is active") { "" } else { open }
+        if (migrate(db, steps, mode, part, mut seen) { _ => {} }?) is .Some(b) { b.0.clone() } else { "" }
     } catch { sqlite.Error { message, .. } => message }
     if idle(run) { run.late += 1; why = "the time limit" }
     sqlite.close(db)
@@ -104,8 +101,8 @@ pub fn ask(command: Command, mut run: Run) -> Said needs { Machine } {
     // A new name for every run: a process that an earlier run left behind can't change this copy.
     run.asked += 1
     let name = "${run.room}/run-${run.asked}"
-    std.sys.Fs.rename("${run.room}/work.db", "$name.db") catch { std.sys.IoError { .. } => return .Quiet { end: .Unknown, loud: true } }
-    let said = watch(command, name, run) catch { std.sys.IoError { .. } => .Quiet { end: .Unknown, loud: true } }
+    std.sys.Fs.rename("${run.room}/work.db", "$name.db") catch { std.sys.IoError { .. } => return .Quiet { end: .Unknown, err: "?" } }
+    let said = watch(command, name, run) catch { std.sys.IoError { .. } => .Quiet { end: .Unknown, err: "?" } }
     clear("$name.db")
     clear("$name.out")
     clear("$name.err")
@@ -129,7 +126,7 @@ fn watch(command: Command, name: str, run: Run) -> Said needs { Machine } fails 
     let how = std.sys.IoChild.close_exit(move child)?
     let out = std.text.from_utf8_lossy(std.sys.Fs.read("$name.out")?)
     let err = std.text.from_utf8_lossy(std.sys.Fs.read("$name.err")?)
-    if out.contains(command.text) || err.contains(command.text) { .Shown { end: how } } else { .Quiet { end: how, loud: !err.trim().is_empty() } }
+    if out.contains(command.text) || err.contains(command.text) { .Shown { end: how } } else { .Quiet { end: how, err: err.trim().clone() } }
 }
 
 /// "ends with exit code 7", or "is killed by signal 11".

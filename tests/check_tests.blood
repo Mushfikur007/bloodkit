@@ -131,6 +131,19 @@ test "an app's own migrator can be the command" {
     }
 }
 
+test "a parent that hides how programs end leads to no wrong answer" {
+    provide { std.sys.Host } {
+        // On Linux nobody learns an exit code while SIGCHLD is ignored, and that is handed down from the parent.
+        make("a.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES(1, 'y');")?
+        put("check.sh", "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'two' FROM t WHERE x = 'y'\"; exit 5\n")?
+        let r = sh("bash -c 'trap \"\" CHLD; exec \"$$BUGCUT\" a.db --check \"sh check.sh\" --match two'")?
+        if r.code == 1 { holds("problem", line(r, "Problem"), "ends with exit code 5") } else {
+            ended(r, 3)
+            holds("report", r.out, "the system doesn't say how your command ended")
+        }
+    }
+}
+
 test "bad input for --check" {
     provide { std.sys.Host } {
         make("a.db", "CREATE TABLE t(id INTEGER);")?

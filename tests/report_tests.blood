@@ -25,7 +25,7 @@ Changed values:    none
 Mode:              one transaction (the default), foreign keys on
                    PRAGMA foreign_keys=OFF in the file has no effect there
 SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
-Cut:               12 tables to 2, 32,500 rows to 2, 7 statements to 4 (53 tries, T)
+Cut:               12 tables to 2, 32,500 rows to 2, 7 statements to 4 (50 tries, T)
 Real values left:  none
 Same shape:        none
 Values in SQL:     none

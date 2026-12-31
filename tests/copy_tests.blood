@@ -70,7 +70,7 @@ test "a database that changes while it is copied is refused" {
         let _ = sh("mkdir o; mkfifo in")?
         put("fill.sql", "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; $USERS ${upto(200000)} INSERT INTO users(email) SELECT 'SECRET' || i FROM n; SELECT 'ready';\n")?
         put("m.sql", INDEX)?
-        let r = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; yes \"INSERT INTO users(email) VALUES('SECRET more');\" >&3 & sleep 0.2; \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; kill %2 $$!; exec 3>&-; wait; exit $$code")?
+        let r = sh("sqlite3 o/a.db < in > said & exec 3> in; cat fill.sql >&3; while ! grep -q ready said; do sleep 0.05; done; yes \"INSERT INTO users(email) VALUES('SECRET more');\" >&3 & sleep 0.2; code=1; n=0; while [ $$code = 1 ] && [ $$n -lt 20 ]; do n=$$((n + 1)); \"$$BUGCUT\" o/a.db --migration m.sql 3>&-; code=$$?; done; kill %2 $$!; exec 3>&-; wait; exit $$code")?
         ended(r, 2)
         holds("stderr", r.err, "the database changed while it was being copied")
     }

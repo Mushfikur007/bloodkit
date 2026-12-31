@@ -65,7 +65,8 @@ These are bad input:
 
 - FILE has its own `BEGIN`, and neither a marker nor `--no-transaction` says that it runs without a transaction.
 - FILE contains `ATTACH` or `VACUUM INTO`. The first could change the original, the second writes the data to another file. A plain `VACUUM` works.
-- FILE holds a command of the `sqlite3` shell, such as `.bail on`. That is no SQL, and whoever loads the case would run it too.
+- FILE holds a command of the `sqlite3` shell, such as `.bail on`, or calls one of its functions `edit`, `writefile` and `load_extension`. Whoever loads the case would run it too.
+- FILE begins a transaction and never commits it. Nothing that it does would stay.
 - With both `--migration` and `--check`, the migration itself fails. Shrink that failure first, with `--migration` alone.
 
 ### When the migration isn't a SQL file
@@ -128,7 +129,7 @@ Names are compared the way SQLite does it: `Users` and `users` are the same tabl
 
 A smaller copy shows the *same* problem only if both are true:
 
-- The same statement fails with the same error, or the same statement damages the same table or link.
+- The same statement fails with the same error, or the same statement damages the same table or link. `FOREIGN KEY constraint failed` names no key, so bugcut finds out which one fails, and it has to be the same.
 - Every other table left in the copy ends the way it did in the full run. A table that survived still survives, and one that kept its rows still keeps them.
 
 ### Same bug
@@ -162,7 +163,7 @@ Before cutting, bugcut runs the command on the full copy:
 It stops, exits with 3 and writes nothing in two situations:
 
 - **Already there.** Before the migration, all three runs print TEXT and end the same way as after it. The report says so and suggests leaving out `--migration`.
-- **Inconclusive.** The three runs disagree about TEXT or about how they end, a run hits the time limit, or the bug also shows on the empty file. It is also inconclusive when the command prints TEXT before the migration but ends differently there. An error message may be quoting TEXT, and the report says so.
+- **Inconclusive.** The three runs disagree about TEXT or about how they end, a run hits the time limit, the command could not run at all (exit code 126 or 127), or the bug also shows on the empty file. It is also inconclusive when the command prints TEXT before the migration but ends differently there. An error message may be quoting TEXT, and the report says so.
 
 Every run gets a copy with a new file name, so a process left over from an earlier run can't change it.
 
@@ -196,7 +197,7 @@ Ctrl-C stops bugcut within a second and deletes the temporary folder, also in th
 
 **The case** goes to `case.sql`: schema, rows, then the migration. `sqlite3 new.db < case.sql` runs it.
 
-- Lost rows and links are silent in SQLite, so the case ends with a statement that shows them, and only while the bug exists. Without the migration it reports nothing wrong. For a parent table that is gone, it asks the schema whether the table is there. An `INSERT` would also fail for other reasons, such as a `NOT NULL` column.
+- Lost rows and links are silent in SQLite, so the case ends with a statement that shows them, and only while the bug exists. Without the migration it reports nothing wrong. For a parent table that is gone, it asks the schema whether the table is there. An `INSERT` would also fail for other reasons, such as a `NOT NULL` column. bugcut tries the statement in the finished case, with and without the migration.
 - The header names the bugcut and SQLite versions, the damage, every column that still holds a real value, and every column whose made-up values keep the real shape.
 - The case never contains your command or its output. With `--check`, you share your script next to it.
 
@@ -213,7 +214,7 @@ Changed values:    none
 Mode:              one transaction (the default), foreign keys on
                    PRAGMA foreign_keys=OFF in the file has no effect there
 SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
-Cut:               12 tables to 2, 32,500 rows to 2, 7 statements to 4 (53 tries, 0.8 s)
+Cut:               12 tables to 2, 32,500 rows to 2, 7 statements to 4 (50 tries, 0.8 s)
 Real values left:  none
 Same shape:        none
 Values in SQL:     none
@@ -242,8 +243,8 @@ Mode:              one transaction (the default), foreign keys on
 
 1. **Copy.** Open the original read-only and copy it with SQLite's backup function into a private temporary folder. If another program is writing, wait up to 5 seconds. Two kinds of database can't be opened without changing something beside the original: a WAL database that lacks its `-shm` or `-wal` file, and one with a journal that a killed program left. bugcut copies those files as they are.
 2. **Look.** Split the migration into statements with SQLite's own `sqlite3_complete`, before running anything. Then run the problem on the full copy, as described above.
-3. **Sample.** Try the first 1, 10, then 100 rows of each table plus the parent rows they need. Rows that break a rule of their own table stay out of the samples, because SQLite refuses to insert them, and so do the rows that point at them. Continue from the first sample that shows the problem, or from the full copy if none does.
-4. **Cut.** Remove half, then quarters, down to single pieces: views, triggers and indexes; tables, each with the statements about it; statements; rows; columns. Keep a cut only if the problem still shows. Repeat until nothing more goes.
+3. **Sample.** Try the first 1, 10, then 100 rows of each table plus the parent rows they need. Rows that break a rule of their own table stay out of the samples, because SQLite refuses to insert them, and so do the rows that point at them. A full-text index is empty in a sample, so the triggers that keep it up to date fail there. Then bugcut tries once more without them. Continue from the first sample that shows the problem, or from the full copy if none does.
+4. **Cut.** Remove half, then quarters, down to single pieces: views, triggers and indexes; foreign key columns; tables, each with the statements about it; statements; rows; columns. Keep a cut only if the problem still shows. Repeat until nothing more goes.
 5. **Swap.** Replace every value with a simple made-up one, such as `'a'` or `1`. If that hides the problem, try one with the same shape, such as `'01111'` for `'01234'`, and list the column as "same shape". If that fails too, or comes out the same, keep the real value and name its column. Columns joined by a foreign key change together.
 6. **Confirm.** Build a new database from the text of the case and look for the problem three more times. If it doesn't show every time, the result is inconclusive.
 
@@ -251,7 +252,7 @@ Mode:              one transaction (the default), foreign keys on
 
 SQLite makes each cut on a copy, with triggers and foreign keys off. When a row goes, the rows that point at it go in the same cut. The before/after rule needs this: cutting an order's items first would make "an order without items" out of nothing. Links that were already broken in the original stay as they are, and a cut may not break a link that was whole. bugcut compares the links one by one, by row and by column. Otherwise a new broken link can hide behind an old one.
 
-**A statement that changed rows may be a repair, so it stays.** Take a migration that deletes duplicates and then adds a unique index. Without the `DELETE`, the index fails on duplicates that the migration had already removed, and the case shows the wrong problem. So every `INSERT`, `UPDATE`, `DELETE` and `CREATE TABLE … AS` that changed rows before the problem stays as long as its table does. With `--check` as well, this covers later statements too: one of them may repair most rows and miss the one that shows the bug.
+**A statement that changed rows may be a repair, so it stays.** Take a migration that deletes duplicates and then adds a unique index. Without the `DELETE`, the index fails on duplicates that the migration had already removed, and the case shows the wrong problem. So every `INSERT`, `UPDATE`, `DELETE` and `CREATE TABLE … AS` that changed rows before the problem stays as long as its table does. If it changed other tables too, through triggers or foreign keys, it stays as long as one of them does. The same goes for a `DROP TABLE` that takes rows of other tables along. The new table of a rebuild keeps getting the old name. With `--check` as well, this covers later statements too: one of them may repair most rows and miss the one that shows the bug.
 
 **What later statements depend on stays too.** Otherwise the case can blame something that the migration had switched off or dropped first.
 
@@ -399,7 +400,6 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
 - bugcut doesn't have the functions, collations and modules that only your app or an extension brings. If the schema needs one, bugcut exits with 2 and names it. If the migration calls one, the report says that the migration fails with `no such function`.
 - A case runs only where its SQL runs. `DELETE … LIMIT`, for example, works in Apple's `sqlite3` and not in Homebrew's.
 - The first run takes as long as the migration itself. That can be long: with no index on `orders.user_id`, the example's `DROP TABLE users` took 9 times as long on 3 times the rows.
-- Many tables joined by foreign keys take time, because every try checks all links again. A chain of 100 tables took 14 s, one of 300 took 153 s. 300 tables without foreign keys took 1 s.
 - A bug that shows only sometimes ends as inconclusive. Repeating it inside your own command can make it steady.
 - bugcut counts rows. Ten deleted rows and ten new ones aren't damage. The list of changed values shows them.
 - With `--check`, a cut or a made-up value can still print the same text for another reason. A made-up status, for example, can fall through a `CASE` in the migration. The narrower your check, the smaller that risk.
@@ -407,7 +407,7 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
 - The copies your command gets aren't in WAL mode, and a case doesn't keep the counters of `AUTOINCREMENT` columns. A bug that needs either doesn't show, or ends as inconclusive.
 - A background process that your command leaves behind keeps running.
 - Give a database that is in use by its own name or a symbolic link. Through a hard link, neither SQLite nor bugcut finds the newest changes in the `-wal` file.
-- A row that breaks a rule of its own table, such as a NULL in a `NOT NULL` column, can't stand in a case, because SQLite refuses to insert it. If the bug needs that row, the result is inconclusive. The same goes for text that isn't valid UTF-8.
+- A row that breaks a rule of its own table, such as a NULL in a `NOT NULL` column, can't stand in a case, because SQLite refuses to insert it. If the bug needs that row, the result is inconclusive. The same goes for text that isn't valid UTF-8 or that holds a NUL.
 - Your command brings its own SQLite, and bugcut can't turn off double-quoted text there. If your command's SQL names a column in double quotes and that column was cut, it can read the name as text.
 - Statements are removed whole, and every column a statement names has to stay. Jellyfin's case has 1 row and 6 statements but 169 lines.
 - Many SQLite builds read a misspelled column in double quotes as text, without an error. That is a wrong value, so it needs `--check`. The report does say that the migration depends on it.
@@ -424,7 +424,6 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
   - Warn when the database has a second name (a hard link) and is in WAL mode.
   - Look at the points before and after the statement less often. With `--migration` and `--check` the command runs about twice as often as it would without that rule.
   - Leave a statement out of the case when it changed rows only after the damage was done.
-  - Cut faster when hundreds of tables are joined by foreign keys.
 - **Never:** a table browser, SQL client, data editor, migration runner, linter, server, accounts, telemetry or AI chat.
 
 These five can wait too. None of them protects the original database or private data.

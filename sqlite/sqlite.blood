@@ -19,6 +19,7 @@ pub shareable extern service Lib {
     priv fn backup_init(dst: u64, dst_name: std.ffi.CStr, src: u64, src_name: std.ffi.CStr) -> u64 = "sqlite3_backup_init"
     priv fn backup_step(b: u64, pages: i32) -> i32 = "sqlite3_backup_step"
     priv fn backup_finish(b: u64) -> i32 = "sqlite3_backup_finish"
+    priv fn db_status(db: u64, op: i32, @ptr mut now: [i32], @ptr mut most: [i32], reset: i32) -> i32 = "sqlite3_db_status"
 }
 
 /// What SQLite says when something fails. `code` is SQLite's own, with its extra detail.
@@ -159,6 +160,13 @@ pub fn split(sql: str) -> Vec<str> needs { Lib } {
     let rest = sql[from..sql.len()].trim().clone()
     if !rest.is_empty() { out.push("$rest\n;") }
     out
+}
+
+/// Would a COMMIT fail now, because a row misses its parent and the check was put off?
+pub fn owes(db: Db) -> bool needs { Lib } {
+    let now: [i32; 1] = [0]
+    let most: [i32; 1] = [0]
+    Lib.db_status(db.raw, 10, mut now, mut most, 0) == 0 && now[0] != 0
 }
 
 /// Lets a statement open a second file (ATTACH, and VACUUM for its own use) or not.

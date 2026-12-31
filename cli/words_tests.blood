@@ -21,6 +21,18 @@ test "comments go, and everything else stays as it is" {
     assert bare("-- one\nSELECT /* two */ '--no', \"/*no*/\" -- three") == "SELECT   '--no', \"/*no*/\""
 }
 
+test "no line of a statement holds only what ends it in the sqlite3 shell" {
+    assert bare("SELECT a\n/\nb, 'x\n/\ny'") == "SELECT a / b, 'x\n/\ny'"
+    assert bare("GO -- next\nSELECT 1") == "GO   SELECT 1"
+    assert bare("SELECT 1 AS\n go\n\n, 2") == "SELECT 1 AS  go  , 2"
+    assert bare("SELECT 1,\r\n 2\n+ 3") == "SELECT 1,\n 2\n+ 3"
+}
+
+test "a comment behind a number, and a mark in front of a word" {
+    assert bare("DEFAULT 0x1E--name\n, 1e-5, 1E+3") == "DEFAULT 0x1E \n, 1e-5, 1E+3"
+    assert step("\u{FEFF}DELETE FROM t").fills == "t"
+}
+
 test "values in SQL: strings, numbers, blobs and every word after DEFAULT" {
     let names: Vec<str> = ["t", "kind"]
     assert values_in("CREATE TABLE t(a TEXT DEFAULT SECRET, b DEFAULT [B c], c DEFAULT -5550001, d DEFAULT X'5E', e DEFAULT 0, f DEFAULT '', g DEFAULT TRUE, h DEFAULT CURRENT_TIMESTAMP)", names) == ["SECRET", "[B c]", "5550001", "X'5E'"]

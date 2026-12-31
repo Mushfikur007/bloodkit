@@ -28,7 +28,11 @@ pub fn words(sql: str) -> Vec<Word> {
         let c = b[i]
         let next: u8 = if i + 1 < n { b[i + 1] } else { 0 }
         let from = i
-        if c == '-' && next == '-' {
+        if c == 239 && i + 2 < n && next == 187 && b[i + 2] == 191 {
+            // SQLite takes a byte order mark for white space, wherever a word can start.
+            i += 3
+            out.push(.Other { text: " " })
+        } else if c == '-' && next == '-' {
             while i < n && b[i] != '\n' { i += 1 }
             out.push(.Comment)
         } else if c == '/' && next == '*' {
@@ -46,7 +50,9 @@ pub fn words(sql: str) -> Vec<Word> {
             i = past_quote(b, i, if c == '`' { '`' } else { ']' })
             out.push(.Other { text: sql[from..i].clone() })
         } else if is_digit(c) || (c == '.' && is_digit(next)) {
-            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '.' || ((b[i] == '-' || b[i] == '+') && (b[i - 1] == 'e' || b[i - 1] == 'E'))) { i += 1 }
+            // A sign belongs to a number only as in 1e-5. In hex an e is a digit, and "0x1E--" starts a comment.
+            let hex = c == '0' && (next == 'x' || next == 'X')
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '.' || (!hex && (b[i] == '-' || b[i] == '+') && (b[i - 1] == 'e' || b[i - 1] == 'E') && i + 1 < n && is_digit(b[i + 1]))) { i += 1 }
             out.push(.Value { text: sql[from..i].clone() })
         } else if is_letter(c) {
             while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '$') { i += 1 }
@@ -59,13 +65,37 @@ pub fn words(sql: str) -> Vec<Word> {
     out
 }
 
-/// `sql` without its comments.
+/// The sqlite3 shell drops a carriage return in front of a line break, also inside quotes. So bugcut never works with one.
+pub fn unix(sql: str) -> str {
+    let out = sql.clone()
+    while out.contains("\r\n") { out = out.replace("\r\n", "\n") }
+    out
+}
+
+/// A line that holds only one of these ends a statement in the sqlite3 shell.
+fn ends_in_shell(word: str) -> bool { word == "/" || word.lower() == "go" }
+
+/// `sql` without its comments, written so that the sqlite3 shell reads it as one statement too.
 pub fn bare(sql: str) -> str {
+    let all = words(unix(sql))
+    // For every line break: does the next word stand alone too easily?
+    let next: Vec<bool> = all.map { _ => false }
+    let risky = false
+    for back in 0..all.len() {
+        let i = all.len() - 1 - back
+        next[i] = risky
+        match all[i] { .Comment => {}, .Quoted { .. } | .Value { .. } => { risky = false }, .Other { text } => if !text.trim().is_empty() { risky = ends_in_shell(text) } }
+    }
     let out = ""
-    for w in words(sql) {
-        match w {
+    risky = false
+    for i in 0..all.len() {
+        match all[i] {
             .Comment => out.push(" ")
-            .Quoted { text } | .Value { text } | .Other { text } => out.push(text)
+            .Quoted { text } | .Value { text } => { out.push(text); risky = false }
+            .Other { text } => {
+                out.push(if text == "\n" && (risky || next[i]) { " " } else { text })
+                if !text.trim().is_empty() { risky = ends_in_shell(text) }
+            }
         }
     }
     out.trim().clone()

@@ -10,15 +10,15 @@ pub fn pieces(db: sqlite.Db) -> Vec<Piece> needs { sqlite.Lib } fails { sqlite.E
     rows.map { r => Piece { drop: "${r[0]} ${ident(r[1])}", name: "${r[0]} ${r[1].lower()}", table: r[2].clone(), sql: r[3].clone() } }
 }
 
-/// A foreign key: the parent table and the columns on both sides. Several keys can stand on the same columns; `nth` tells
-/// them apart, in the order of the table's definition.
-pub struct Key { pub parent: str, pub own: Vec<str>, pub theirs: Vec<str>, pub nth: u64 }
+/// A foreign key: the parent table and the columns on both sides. `id` is SQLite's number for it in this schema. Several keys can
+/// stand on the same columns; `nth` tells them apart, in the order of the table's definition.
+pub struct Key { pub id: u64, pub parent: str, pub own: Vec<str>, pub theirs: Vec<str>, pub nth: u64 }
 
 pub fn keys(db: sqlite.Db, table: str) -> Vec<Key> needs { sqlite.Lib } fails { sqlite.Error } {
     let out: Vec<Key> = []
     let last = ""
-    for r in sqlite.query(db, "SELECT id, \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(l.\"table\") WHERE pk=l.seq+1)) FROM pragma_foreign_key_list(${text(table)}) l ORDER BY id DESC, seq")? {
-        if r[0] == last { let i = out.len() - 1; out[i].own.push(r[2].clone()); out[i].theirs.push(r[3].clone()) } else { out.push(Key { parent: r[1].clone(), own: [r[2].clone()], theirs: [r[3].clone()], nth: 0 }) }
+    for r in sqlite.query(db, "SELECT id, \"table\", \"from\", coalesce(\"to\", (SELECT name FROM pragma_table_info(l.\"table\", 'main') WHERE pk=l.seq+1)) FROM pragma_foreign_key_list(${text(table)}, 'main') l ORDER BY id DESC, seq")? {
+        if r[0] == last { let i = out.len() - 1; out[i].own.push(r[2].clone()); out[i].theirs.push(r[3].clone()) } else { out.push(Key { id: std.num.parse_u64(r[0]) ?? 0, parent: r[1].clone(), own: [r[2].clone()], theirs: [r[3].clone()], nth: 0 }) }
         last = r[0].clone()
     }
     for i in 0..out.len() { let n: u64 = 0; for j in 0..i { if same_names(out[j].own, out[i].own) { n += 1 } }; out[i].nth = n }
@@ -45,7 +45,7 @@ fn row_key(db: sqlite.Db, table: str) -> str needs { sqlite.Lib } {
     let without = (number(db, "SELECT wr FROM pragma_table_list(${text(table)}) WHERE schema='main'") ?? 0) == 1
     let taken = columns(db, table).map { c => c.lower() }
     if !without { for name in ["rowid", "_rowid_", "oid"] { if !taken.contains(name) { return name.clone() } } }
-    let rows = sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)}) WHERE pk>0 ORDER BY pk") catch { sqlite.Error { .. } => return "rowid" }
+    let rows = sqlite.query(db, "SELECT name FROM pragma_table_info(${text(table)}, 'main') WHERE pk>0 ORDER BY pk") catch { sqlite.Error { .. } => return "rowid" }
     std.text.join(rows.map { r => ident(r[0]) }, ", ")
 }
 
@@ -223,6 +223,12 @@ pub fn sample(base: sqlite.Db, path: str, k: u64) -> sqlite.Db needs { sqlite.Li
     small
 }
 
+/// The triggers that write to a virtual table, such as those that keep a full-text index up to date. Without its rows they fail.
+pub fn on_virtual(db: sqlite.Db) -> Vec<Piece> needs { sqlite.Lib } fails { sqlite.Error } {
+    let virtual = tables(db)?.filter { t => t.is_virtual }.map { t => t.name.lower() }
+    pieces(db)?.filter { p => p.name.starts_with("trigger ") && (names(p.sql).any { w => virtual.contains(w) }) }
+}
+
 /// Makes every virtual table again without its rows. They can't be cut, so none may reach a case.
 pub fn empty_virtual(db: sqlite.Db) needs { sqlite.Lib } fails { sqlite.Error } {
     for t in tables(db)? { if t.is_virtual { let _ = sqlite.query(db, "DROP TABLE ${ident(t.name)}; ${t.sql}")? } }
@@ -269,16 +275,24 @@ fn has_step(steps: Vec<Step>, n: u64) -> bool { steps.any { s => s.n == n } }
 /// The steps without those that name one of these tables.
 fn leaving(steps: Vec<Step>, names: Vec<str>) -> Vec<Step> { steps.filter { s => !(names.any { t => s.words.contains(t) }) } }
 
-/// May these steps go? A statement that changed rows may be a repair, so it goes only when its table goes. A PRAGMA that
-/// took effect changes how later statements run, so it goes only when none of them is left.
-fn fair(steps: Vec<Step>, rest: Vec<Step>, acted: Vec<u64>, here: Vec<str>) -> bool {
+fn adds_rows(s: Step) -> bool { !s.fills.is_empty() && s.makes.is_empty() && (one_of("insert replace", s.words[0]) || (s.words[0] == "with" && (s.words.contains("insert") || s.words.contains("replace")))) }
+
+/// May these steps go? A statement that changed rows may be a repair, so it goes only when every table goes whose rows it changed.
+/// A PRAGMA that took effect changes how later statements run, so it goes only when none of them is left.
+fn fair(steps: Vec<Step>, rest: Vec<Step>, acted: Vec<Act>, here: Vec<str>) -> bool {
     for s in steps {
-        if !acted.contains(s.n) || has_step(rest, s.n) { continue }
+        if has_step(rest, s.n) { continue }
+        // A rebuild without its INSERT would empty the table by itself.
+        if adds_rows(s) && (rest.any { r => r.renames.0 == s.fills || (r.makes == s.fills && here.contains(s.fills)) }) { return false }
+        // The new table of a rebuild holds what the statement that filled it may have repaired, so it has to get its name.
+        if here.contains(s.renames.1) && (acted.any { a => a.tables.contains(s.renames.0) }) { return false }
+        let act = acted.find_index { a => a.n == s.n }
+        if act is .None { continue }
         if s.pragma {
             if (rest.any { r => r.n > s.n }) { return false }
             continue
         }
-        let names = all_names([s.fills.clone()], steps)
+        let names = if act is .Some(i) { all_names(acted[i].tables, steps) } else { [] }
         if (names.any { n => here.contains(n) }) || (rest.any { r => names.contains(r.makes) }) { return false }
     }
     true
@@ -289,12 +303,15 @@ fn undropped(steps: Vec<Step>, ps: Vec<Piece>) -> Vec<Step> {
     steps.filter { s => s.drops_piece.is_empty() || !(ps.any { p => p.name == s.drops_piece }) || (steps.any { m => m.makes_piece == s.drops_piece && m.n < s.n }) }
 }
 
-/// These steps together with the other half of each pair: what makes a trigger, index or view, and what drops it.
+/// These steps together with the other half of each pair: what makes a trigger, index or view, and what drops it. In a rebuild also
+/// what drops the old table, and what gives its name to the new one.
 /// The second list holds the pieces that the schema itself makes.
 fn partners(steps: Vec<Step>, going: Vec<Step>, ps: Vec<Piece>) -> (Vec<u64>, Vec<Piece>) {
     let all = going.map { s => s.n }
     let owned: Vec<Piece> = []
     for s in going {
+        if !s.drops.is_empty() { for r in steps { if r.renames.1 == s.drops && r.n > s.n { all.push(r.n); break } } }
+        if !s.renames.1.is_empty() { for d in steps { if d.drops == s.renames.1 && d.n < s.n { all.push(d.n) } } }
         if !s.makes_piece.is_empty() { for d in steps { if d.drops_piece == s.makes_piece && d.n > s.n { all.push(d.n); break } } }
         if s.drops_piece.is_empty() { continue }
         let makers = steps.filter { m => m.makes_piece == s.drops_piece && m.n < s.n }
@@ -312,7 +329,7 @@ fn weight(base: sqlite.Db, steps: Vec<Step>) -> u64 needs { sqlite.Lib } fails {
 
 /// Cuts pieces, tables, statements, rows and columns out of `base` until nothing more goes. `acted` holds the statements
 /// that changed rows or settings before the problem. Answers the statements that are left.
-pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<u64>, probe: Probe, mut run: Run) -> Vec<Step> needs { Machine } fails { sqlite.Error } {
+pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<Act>, probe: Probe, mut run: Run) -> Vec<Step> needs { Machine } fails { sqlite.Error } {
     let steps = all.clone()
     while !stopped(run) {
         let start = weight(base, steps)?
@@ -325,20 +342,38 @@ pub fn cut_down(base: sqlite.Db, all: Vec<Step>, acted: Vec<u64>, probe: Probe, 
             if ok { ps = without(ps, from, to); steps = rest.clone() }
             ok
         }
-        let names = tables(base)?.map { t => t.name.clone() }
-        cut_runs(names.len()) { from, to =>
+        // Key columns next: a table can't go while rows point at it, and in a long chain that would hold up every one of them.
+        let linked: Vec<str> = []
+        for t in tables(base)? {
+            for k in keys(base, t.name)? {
+                let one = "ALTER TABLE ${ident(t.name)} DROP COLUMN ${ident(k.own[0])}"
+                if k.own.len() == 1 && !linked.contains(one) { linked.push(one) }
+            }
+        }
+        cut_runs(linked.len()) { from, to =>
+            let ok = try_cut(base, std.text.join(linked.slice(from, to), "; "), steps, probe, mut run)
+            if ok { linked = without(linked, from, to) }
+            ok
+        }
+        // Virtual tables first: without the table that it reads from, one can't even be dropped.
+        let every = tables(base)?
+        let virtual = every.filter { t => t.is_virtual }
+        let ordered = virtual.map { t => t.name.clone() }
+        ordered.append_move(every.filter { t => !t.is_virtual }.map { t => t.name.clone() })
+        cut_runs(ordered.len()) { from, to =>
             // The statements about a table go with it.
-            let going = names.slice(from, to).map { t => t.lower() }
-            let left = without(names, from, to)
-            let change = std.text.join(names.slice(from, to).map { t => "DROP TABLE ${ident(t)}" }, "; ")
+            let going = ordered.slice(from, to).map { t => t.lower() }
+            let left = without(ordered, from, to)
+            if (virtual.any { v => left.contains(v.name) && (names(v.sql).any { w => going.contains(w) }) }) { return false }
+            let change = std.text.join(ordered.slice(from, to).map { t => "DROP TABLE ${ident(t)}" }, "; ")
             let on_them = (pieces(base) catch { sqlite.Error { .. } => [] }).filter { p => going.contains(p.table) }
             let rest = undropped(leaving(steps, all_names(going, steps)), on_them)
             let ok = fair(steps, rest, acted, left.map { t => t.lower() }) && try_cut(base, change, rest, probe, mut run)
             if ok { steps = rest.clone() } else if to - from == 1 && rest.len() != steps.len() { ok = try_cut(base, change, steps, probe, mut run) }
-            if ok { names = left.clone() }
+            if ok { ordered = left.clone() }
             ok
         }
-        let here = names.map { t => t.lower() }
+        let here = ordered.map { t => t.lower() }
         ps = pieces(base)?
         let line = steps.clone()
         cut_runs(line.len()) { from, to =>
