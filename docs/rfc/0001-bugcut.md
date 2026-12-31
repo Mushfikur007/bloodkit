@@ -2,7 +2,6 @@
 
 **Status:** agreed on 31 December 2026.
 **Date:** 30 December 2026, last revised on 31 December 2026 after the third review.
-**Name:** The repository, README, banner and logo still carry the old name, BloodKit. They change in a separate step.
 
 ## Problem
 
@@ -400,6 +399,7 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
 - bugcut doesn't have the functions, collations and modules that only your app or an extension brings. If the schema needs one, bugcut exits with 2 and names it. If the migration calls one, the report says that the migration fails with `no such function`.
 - A case runs only where its SQL runs. `DELETE … LIMIT`, for example, works in Apple's `sqlite3` and not in Homebrew's.
 - The first run takes as long as the migration itself. That can be long: with no index on `orders.user_id`, the example's `DROP TABLE users` took 9 times as long on 3 times the rows.
+- Many tables joined by foreign keys take time, because every try checks all links again. A chain of 100 tables took 14 s, one of 300 took 153 s. 300 tables without foreign keys took 1 s.
 - A bug that shows only sometimes ends as inconclusive. Repeating it inside your own command can make it steady.
 - bugcut counts rows. Ten deleted rows and ten new ones aren't damage. The list of changed values shows them.
 - With `--check`, a cut or a made-up value can still print the same text for another reason. A made-up status, for example, can fall through a `CASE` in the migration. The narrower your check, the smaller that risk.
@@ -418,6 +418,13 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
 - **Later, if v0.1 gets real users:** Postgres first, then Studio, a window that shows the cutting. Each gets its own RFC. "Settled in the review" says what counts as real users.
 - **Later:** `--json` and cutting rows in virtual tables such as FTS5. When `--json` comes, its list of values in SQL is called `values_in_sql`.
 - **Later:** queries that fail, return different rows or stop using an index. "It got slower" isn't planned: small copies are always fast, so there is no steady yes or no.
+- **Later, ideas from building v0.1:**
+  - Write text that isn't valid UTF-8 into a case as `CAST(x'...' AS TEXT)`. Today such a bug ends without an answer.
+  - Keep the counters of `AUTOINCREMENT` columns in a case.
+  - Warn when the database has a second name (a hard link) and is in WAL mode.
+  - Look at the points before and after the statement less often. With `--migration` and `--check` the command runs about twice as often as it would without that rule.
+  - Leave a statement out of the case when it changed rows only after the damage was done.
+  - Cut faster when hundreds of tables are joined by foreign keys.
 - **Never:** a table browser, SQL client, data editor, migration runner, linter, server, accounts, telemetry or AI chat.
 
 These five can wait too. None of them protects the original database or private data.
@@ -478,8 +485,7 @@ Each line is an automated test, except 11 and what is marked "by hand". The test
 - **Name:** `bugcut`, without a subcommand. On 31 December 2026 no repository on GitHub and no package on npm, PyPI, crates.io or Homebrew had exactly this name. Trademarks and domains aren't checked.
 - **After v0.1:** Postgres, then Studio, and only if v0.1 gets real users.
 - **Real users:** at least five people we don't know have each shrunk a bug of their own within 90 days. An issue in this repository or a case posted in another project counts. The clock starts when the Linux release is out and the tool is announced where SQLite users are. Below five, there is no Postgres and no Studio.
-- **Announcement:** three places, their rules and the draft are in [0001-announcement.md](0001-announcement.md). Nothing gets posted without a yes.
-- **Posts:** the drafts for the public cases are in [0001-case-drafts.md](0001-case-drafts.md). Each one needs a separate yes. As of 31 December 2026 only Skybrud #256 should get one. Harbour #21 is optional, because v1.16.0 fixed it. ncps #1562 has an open fix by its owner, Jellyfin forbids AI-written comments, and burncloud keeps #908 for human decisions.
+- **Announcement and posts:** the drafts are kept outside this repository. Nothing gets posted without a separate yes. As of 31 December 2026 only Skybrud #256 should get a post. Harbour #21 is optional, because v1.16.0 fixed it. ncps #1562 has an open fix by its owner, Jellyfin forbids AI-written comments, and burncloud keeps #908 for human decisions.
 - **What can wait:** the five lines in the table under "Not in v0.1".
 - **Changed values:** listed, not counted as damage.
 - **Migration defaults:** foreign keys on and one transaction, and the markers override the transaction. All five public projects run with foreign keys on.
