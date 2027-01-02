@@ -189,7 +189,7 @@ The browser tests also passed on the real address, in all three browsers: no req
 | Item | Result |
 |---|---|
 | 1, 2, 3, 5, 8, 10 | Hold |
-| 4 | Holds in the three browsers. Still open: the copy button on a real phone |
+| 4 | Holds. Mushfikur Rahman checked the copy button by hand on a real phone on 2 January 2027 |
 | 6 | Holds, also with another tab in front |
 | 7 | Holds. Checked by hand by Mushfikur Rahman on a real phone on 2 January 2027 |
 | 9 | Holds. The banner has 297 KB, moves in GitHub's README and stands still with reduced motion |
