@@ -1,0 +1,107 @@
+/// Options, bad input, and files that bugcut must not touch.
+namespace bugcut_tests
+
+const TWO: str = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');"
+const FAILS: str = "CREATE UNIQUE INDEX u ON users(email);\n"
+
+test "bad input ends with 2 and says why" {
+    provide { std.sys.Host } {
+        make("a.db", TWO)?
+        put("m.sql", FAILS)?
+        put("text.txt", "this is no database, and it is longer than one hundred bytes, because SQLite reads that much of a header first.")?
+        put("attach.sql", "ATTACH 'x.db' AS x;\nDELETE FROM x.users;\n")?
+        put("into.sql", "VACUUM INTO 'copy.db';\n")?
+        put("begin.sql", "BEGIN;\nDELETE FROM users;\nCOMMIT;\n")?
+        put("self.sql", "ATTACH 'a.db' AS x;\nDELETE FROM x.users;\n")?
+        let before = sh("cksum a.db")?.out
+        for c in [
+            ("--migration m.sql", "DB"), ("a.db", "--migration"), ("a.db --migration nofile.sql", "nofile.sql"), ("nofile.db --migration m.sql", "nofile.db"),
+            ("text.txt --migration m.sql", "not a database"), ("a.db --migration m.sql --nonsense", "--nonsense"), ("a.db --migration m.sql --foreign-keys maybe", "--foreign-keys"),
+            ("a.db --migration m.sql --timeout 0", "--timeout"), ("a.db --migration m.sql --match text", "--match"),
+            ("a.db --migration attach.sql", "ATTACH"), ("a.db --migration self.sql --no-transaction", "ATTACH"), ("a.db --migration into.sql --no-transaction", "VACUUM INTO"), ("a.db --migration begin.sql", "--no-transaction"),
+        ] {
+            let r = bugcut(c.0)?
+            if r.code != 2 { std.test.fail_msg("bugcut ${c.0}: exit code ${r.code}, wanted 2\n${r.out}${r.err}") }
+            holds("bugcut ${c.0}, stderr", r.err, c.1)
+            want("bugcut ${c.0}, stdout", r.out, "")
+        }
+        want("the original", sh("cksum a.db")?.out, before)
+        want("files", sh("ls")?.out, "a.db\nattach.sql\nbegin.sql\ninto.sql\nm.sql\nmake.sql\nself.sql\ntext.txt\n")
+    }
+}
+
+test "help and version" {
+    provide { std.sys.Host } {
+        let help = bugcut("--help")?
+        ended(help, 0)
+        for o in ["--migration", "--check", "--match", "--timeout", "--foreign-keys", "--no-transaction", "-o"] { holds("--help", help.out, o) }
+        let version = bugcut("--version")?
+        ended(version, 0)
+        holds("--version", version.out, "0.1.0")
+    }
+}
+
+test "-o decides where the case goes" {
+    provide { std.sys.Host } {
+        let r = migrate(TWO, FAILS, "-o small.sql")?
+        ended(r, 1)
+        holds("report", r.out, "Wrote small.sql. Run it with: sqlite3 new.db < small.sql")
+        want("the case", shown("small.sql")?, "UNIQUE constraint failed: users.email")
+        want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+    }
+}
+
+test "a file that bugcut did not write is never replaced" {
+    provide { std.sys.Host } {
+        make("a.db", TWO)?
+        put("m.sql", FAILS)?
+        put("notes.sql", "my own work\n")?
+        put("empty.sql", "")?
+        let before = sh("cksum a.db m.sql notes.sql empty.sql")?.out
+        for o in ["notes.sql", "a.db", "m.sql", "empty.sql", "."] {
+            let r = bugcut("a.db --migration m.sql -o $o")?
+            if r.code != 2 { std.test.fail_msg("-o $o: exit code ${r.code}, wanted 2\n${r.out}${r.err}") }
+            holds("-o $o, stderr", r.err, o)
+        }
+        want("the files", sh("cksum a.db m.sql notes.sql empty.sql")?.out, before)
+    }
+}
+
+test "a case from an earlier run is replaced" {
+    provide { std.sys.Host } {
+        let _ = migrate(TWO, FAILS, "")?
+        let r = bugcut("a.db --migration m.sql")?
+        ended(r, 1)
+        holds("the case", read("case.sql")?, "CREATE UNIQUE INDEX u")
+    }
+}
+
+test "nothing is written when there is no problem" {
+    provide { std.sys.Host } {
+        put("case.sql", "-- Made with bugcut 0.1.0 and SQLite 3.55.0.\nan older case\n")?
+        let r = migrate(TWO, "CREATE INDEX i ON users(email);\n", "")?
+        ended(r, 0)
+        holds("report", r.out, "No damage found")
+        want("the older case", read("case.sql")?, "-- Made with bugcut 0.1.0 and SQLite 3.55.0.\nan older case\n")
+    }
+}
+
+test "foreign keys can be switched off" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("0042.sql", fixture("rebuild_users.sql")?)?
+        let r = bugcut("shop.db --migration 0042.sql --foreign-keys off")?
+        ended(r, 0)
+        want("mode", line(r, "Mode"), "one transaction (the default), foreign keys off")
+    }
+}
+
+test "a case that could not be written is refused before any work" {
+    provide { std.sys.Host } {
+        make("a.db", TWO)?
+        put("m.sql", FAILS)?
+        let r = bugcut("a.db --migration m.sql -o nofolder/case.sql")?
+        ended(r, 2)
+        want("stderr", r.err, "bugcut: the folder of nofolder/case.sql doesn't exist\n")
+    }
+}

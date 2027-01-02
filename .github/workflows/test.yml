@@ -1,0 +1,37 @@
+# Every test on every system that bugcut supports, with the program that gets released.
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: macos-15, blood: macos-arm64, sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a, target: "" }
+          - { on: macos-26, blood: macos-arm64, sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a, target: "" }
+          - { on: ubuntu-24.04, blood: linux-x86_64, sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a, target: x86_64-linux-musl }
+          - { on: ubuntu-24.04-arm, blood: linux-arm64, sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8, target: aarch64-linux-musl }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood 0.0.27
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-${{ matrix.blood }}.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood" && tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - name: Install a compiler for the static program, and sqlite3
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q clang lld musl-dev sqlite3
+      - name: Install a stock sqlite3 beside Apple's
+        if: runner.os == 'macOS'
+        run: brew install sqlite
+      - run: blood check && blood lint
+      - run: BLOOD_CPU=generic blood build bugcut.main ${{ matrix.target && format('--target {0}', matrix.target) }} -o bugcut
+      - run: BUGCUT="$PWD/bugcut" ./test.sh

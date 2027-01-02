@@ -1,0 +1,81 @@
+/// What is no damage but has to be visible: dropped and new tables and columns, and changed values.
+namespace bugcut_tests
+
+test "a dropped table is listed with its rows" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("m.sql", "DROP TABLE order_items;\n")?
+        let r = bugcut("shop.db --migration m.sql")?
+        ended(r, 0)
+        want("report", r.out, "No damage found
+Gone:              table order_items (10,000 rows)
+New:               none
+Changed values:    none
+Mode:              one transaction (the default), foreign keys on
+SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
+")
+    }
+}
+
+test "a renamed table looks like one that is gone and one that is new" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("m.sql", "ALTER TABLE order_items RENAME TO order_lines;\n")?
+        let r = bugcut("shop.db --migration m.sql")?
+        ended(r, 0)
+        want("gone", line(r, "Gone"), "table order_items (10,000 rows)")
+        want("new", line(r, "New"), "table order_lines (10,000 rows)")
+    }
+}
+
+test "a dropped column and a new one are listed" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("m.sql", "ALTER TABLE products DROP COLUMN title;\nALTER TABLE users ADD COLUMN age INTEGER;\n")?
+        let r = bugcut("shop.db --migration m.sql")?
+        ended(r, 0)
+        want("gone", line(r, "Gone"), "column products.title")
+        want("new", line(r, "New"), "column users.age")
+        want("changed values", line(r, "Changed values"), "none")
+    }
+}
+
+test "changed values are counted by column, also when only the type changes" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE people(id INTEGER PRIMARY KEY, zip TEXT COLLATE NOCASE, name TEXT, age INTEGER); ${upto(3000)} INSERT INTO people SELECT i, '0' || (1000 + i), 'SECRET' || i, i FROM n;"
+        let r = migrate(sql, "CREATE TABLE p2(id INTEGER PRIMARY KEY, zip INTEGER, name TEXT, age INTEGER);\nINSERT INTO p2 SELECT id, zip, name, iif(id > 2990, 0, age) FROM people;\nDROP TABLE people;\nALTER TABLE p2 RENAME TO People;\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "people.zip (3,000 rows), people.age (10 rows)")
+        want("gone", line(r, "Gone"), "none")
+        want("new", line(r, "New"), "none")
+        lacks("report", r.out, "SECRET")
+    }
+}
+
+test "rows whose key is gone are listed, and tables without a key are named" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE tag(name TEXT PRIMARY KEY, n INTEGER); INSERT INTO tag VALUES('SECRET a', 1), ('SECRET b', 2), ('SECRET c', 3); CREATE TABLE log(line TEXT); INSERT INTO log VALUES('SECRET');"
+        let r = migrate(sql, "UPDATE tag SET name = upper(name) WHERE n < 3;\n", "")?
+        ended(r, 0)
+        want("changed values", line(r, "Changed values"), "tag: 2 rows whose key is gone")
+        holds("report", r.out, "\n                   log isn't compared, because it has no primary key\n")
+    }
+}
+
+test "a migration that fails has nothing to compare" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');", "ALTER TABLE users ADD COLUMN age INTEGER;\nCREATE UNIQUE INDEX u ON users(email);\n", "")?
+        ended(r, 1)
+        for label in ["Gone", "New", "Changed values"] { want(label, line(r, label), "(no line $label)") }
+    }
+}
+
+test "with a command the report lists the same changes" {
+    provide { std.sys.Host } {
+        put("m.sql", "ALTER TABLE t ADD COLUMN b INTEGER;\nUPDATE t SET a = 0 WHERE id > 1;\n")?
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER); INSERT INTO t VALUES(1, 5), (2, 6), (3, 7);", "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'a zero' FROM t WHERE a = 0 LIMIT 1\"\n", "--migration m.sql --match 'a zero'")?
+        ended(r, 1)
+        want("new", line(r, "New"), "column t.b")
+        want("changed values", line(r, "Changed values"), "t.a (2 rows)")
+    }
+}

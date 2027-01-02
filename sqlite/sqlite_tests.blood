@@ -1,0 +1,39 @@
+namespace sqlite
+
+test "a trigger is one statement, and a file may end without a semicolon" {
+    provide { Lib } {
+        let got = split("CREATE TABLE a(x);\nCREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM a; SELECT 1; END;\nSELECT ';'; DROP TABLE a")
+        assert got.len() == 4
+        assert got[1].trim() == "CREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM a; SELECT 1; END;"
+        assert got[2].trim() == "SELECT ';';"
+        assert got[3] == "DROP TABLE a\n;"
+    }
+}
+
+test "query gives the rows of the last statement, and its error" {
+    provide { Lib } {
+        let db = open(":memory:")?
+        assert query(db, "CREATE TABLE a(x, y); INSERT INTO a VALUES(1, NULL), ('b', 2.5); SELECT * FROM a")? == [["1", "NULL"], ["b", "2.5"]]
+        let why = try { let _ = query(db, "SELECT nope FROM a")?; "" } catch { Error { message, .. } => message }
+        assert why == "no such column: nope"
+        close(db)
+    }
+}
+
+test "names_only turns an unknown double-quoted name into an error" {
+    provide { Lib } {
+        let db = open(":memory:")?
+        assert query(db, "SELECT \"word\"")? == [["word"]]
+        names_only(db)
+        let why = try { let _ = query(db, "SELECT \"word\"")?; "" } catch { Error { message, .. } => message }
+        assert why.starts_with("no such column")
+        close(db)
+    }
+}
+
+test "semicolons in quotes and comments end no statement" {
+    provide { Lib } {
+        assert split("INSERT INTO a VALUES('x;y''z;'); -- no; end\nSELECT \"a;b\", [c;d] /* e; */ FROM `f;g`;").len() == 2
+        assert split("SELECT 'never closed; SELECT 1;").len() == 1
+    }
+}

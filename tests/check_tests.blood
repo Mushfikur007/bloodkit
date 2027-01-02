@@ -1,0 +1,166 @@
+/// `--check`: the user's own command says when the bug shows.
+namespace bugcut_tests
+
+/// Invoices whose lines add up to less than nothing, one of 500, among tables that don't matter.
+fn invoices() -> str { "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE invoices(id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), note TEXT); CREATE TABLE lines(id INTEGER PRIMARY KEY, invoice_id INTEGER REFERENCES invoices(id), qty INTEGER, price INTEGER); CREATE TABLE junk(id INTEGER PRIMARY KEY, x TEXT); ${upto(100)} INSERT INTO customers SELECT i, 'SECRET' || i FROM n; ${upto(500)} INSERT INTO invoices SELECT i, 1 + i % 100, 'SECRET' FROM n; ${upto(3000)} INSERT INTO lines SELECT i, 1 + i % 500, iif(i = 2222, -40, 1), 3 FROM n; ${upto(500)} INSERT INTO junk SELECT i, 'SECRET' FROM n;" }
+const TOTAL: str = "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'total is negative' FROM customers c JOIN invoices i ON i.customer_id = c.id JOIN lines l ON l.invoice_id = i.id GROUP BY i.id HAVING sum(l.qty * l.price) < 0 LIMIT 1\" | grep . && exit 7\nexit 0\n"
+
+test "a command that finds a negative total keeps three rows" {
+    provide { std.sys.Host } {
+        let r = check(invoices(), TOTAL, "--match 'total is negative'")?
+        ended(r, 1)
+        want("size", size(r), "3/3")
+        want("problem", line(r, "Problem"), "your command prints \"total is negative\" and ends with exit code 7")
+        want("the case with the command", before_and_after("total is negative")?.1, "shown, exit code 7")
+        let text = read("case.sql")?
+        lacks("the case", text, "SECRET")
+        lacks("the case", text, "check.sh")
+        lacks("the case", text, "total is negative")
+        holds("header", text, "-- A command showed the problem. It isn't part of this file.\n")
+        for label in ["Where", "Also", "Mode"] { want(label, line(r, label), "(no line $label)") }
+        holds("same shape", line(r, "Same shape"), "lines.qty")
+    }
+}
+
+test "a text that never shows is no problem" {
+    provide { std.sys.Host } {
+        let r = check(invoices(), "echo all is well\n", "--match 'ALL IS WELL'")?
+        ended(r, 0)
+        holds("report", r.out, "No problem found")
+        want("case.sql", sh("ls case.sql 2>/dev/null")?.out, "")
+    }
+}
+
+test "a command that says it on an empty database too has nothing to do with the data" {
+    provide { std.sys.Host } {
+        let r = check(invoices(), "cp \"$$BUGCUT_DB\" copy.db && echo broken\n", "--match broken")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive: it also shows on an empty database")
+    }
+}
+
+test "runs that disagree end without an answer" {
+    provide { std.sys.Host } {
+        put("n", "0")?
+        let r = check(invoices(), "n=$$(( $$(cat n) + 1 )); echo $$n > n; [ $$(( n % 3 )) = 0 ] || echo broken\n", "--match broken")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive: 3 runs did not agree")
+    }
+}
+
+test "the same text with another exit code is another problem" {
+    provide { std.sys.Host } {
+        // Without the table the shell repeats the query in its error, and so the text.
+        let r = check("CREATE TABLE plans(id INTEGER PRIMARY KEY, tier TEXT); INSERT INTO plans VALUES(1, 'free'), (2, 'gold');", "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'odd plan' FROM plans WHERE tier = 'gold'\" 2>&1 || { echo 'odd plan'; exit 4; }\n", "--match 'odd plan'")?
+        ended(r, 1)
+        holds("the case", read("case.sql")?, "'gold'")
+        want("real values", line(r, "Real values left"), "plans.tier")
+    }
+}
+
+test "a command that a signal kills can be the bug" {
+    provide { std.sys.Host } {
+        let r = check("CREATE TABLE plans(id INTEGER PRIMARY KEY, tier TEXT); ${upto(200)} INSERT INTO plans SELECT i, iif(i = 150, 'gold', 'free') FROM n;", "sqlite3 \"$$BUGCUT_DB\" \"SELECT id FROM plans WHERE tier = 'gold'\" | grep -q . && { echo crashing; kill -SEGV $$$$; }\nexit 0\n", "--match crashing")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "your command prints \"crashing\" and is killed by signal 11")
+        want("size", size(r), "1/1")
+    }
+}
+
+test "a command gets no keyboard input" {
+    provide { std.sys.Host } {
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);", "cat\nsqlite3 \"$$BUGCUT_DB\" 'SELECT 12345 FROM t'\n", "--match 12345 --timeout 5")?
+        ended(r, 1)
+    }
+}
+
+test "a command that hangs ends without an answer after the limit, and nothing of it stays" {
+    provide { std.sys.Host } {
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);", "echo broken\nsleep 4711 & sleep 4711\n", "--match broken --timeout 1")?
+        ended(r, 3)
+        holds("report", r.out, "Inconclusive: your command hit the time limit of 1 s")
+        want("processes", sh("sleep 0.2; ps -A -o args= | grep '^sleep 4711'")?.out, "")
+    }
+}
+
+test "Ctrl-C and a closed terminal stop a running command with everything it started" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);")?
+        for s in [("INT", "4712"), ("HUP", "4713")] {
+            put("check.sh", "echo broken\nsleep ${s.1} & sleep ${s.1}\n")?
+            let r = sh("\"$$BUGCUT\" a.db --check 'sh check.sh' --match broken & p=$$!; sleep 1; date +%s > at; kill -${s.0} $$p; wait $$p; code=$$?; echo $$(( $$(date +%s) - $$(cat at) )) > took; exit $$code")?
+            ended(r, 3)
+            let took = read("took")?.trim().clone()
+            if took != "0" && took != "1" { std.test.fail_msg("${s.0} took $took seconds") }
+            want("processes after ${s.0}", sh("sleep 0.2; ps -A -o args= | grep '^sleep ${s.1}'")?.out, "")
+        }
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "a try that hits the limit is counted in the report" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE settings(name TEXT); INSERT INTO settings VALUES('currency'); CREATE TABLE price(id INTEGER PRIMARY KEY, amount INTEGER); ${upto(400)} INSERT INTO price SELECT i, i FROM n;"
+        let r = check(sql, "sqlite3 \"$$BUGCUT_DB\" 'SELECT 1 FROM settings' > /dev/null 2>&1 || sleep 9\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'a price of ' || amount FROM price WHERE amount = 5\"\n", "--match 'a price of 5' --timeout 1")?
+        ended(r, 1)
+        holds("the case", read("case.sql")?, "CREATE TABLE settings")
+        holds("time limit", line(r, "Time limit"), "hit it, so another run can give another case")
+    }
+}
+
+test "a process that one run leaves behind does not reach the next one, and the folder goes" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE log(id INTEGER PRIMARY KEY, msg TEXT); ${upto(200)} INSERT INTO log SELECT i, iif(i = 77, 'boom', 'SECRET' || i) FROM n;"
+        let r = check(sql, "(for i in 1 2 3 4 5 6 7 8; do sleep 0.04; sqlite3 \"$$BUGCUT_DB\" \"INSERT INTO log(msg) VALUES('boom')\"; done) > /dev/null 2>&1 &\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'found it' FROM log WHERE msg = 'boom' LIMIT 1\"\n", "--match 'found it'")?
+        ended(r, 1)
+        want("size", size(r), "1/1")
+        holds("the case", read("case.sql")?, "'boom'")
+        want("temporary folders", sh("sleep 0.6; ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "an app's own migrator can be the command" {
+    provide { std.sys.Host } {
+        let sql = "PRAGMA user_version=3; PRAGMA application_id=9; CREATE TABLE jobs(id INTEGER PRIMARY KEY, name TEXT, next INTEGER); CREATE TABLE junk(id INTEGER PRIMARY KEY); ${upto(300)} INSERT INTO jobs SELECT i, 'SECRET' || i, iif(i = 222, NULL, i) FROM n;"
+        let migrator = "[ \"$$(sqlite3 \"$$BUGCUT_DB\" 'PRAGMA user_version')\" = 3 ] || { echo 'nothing to do'; exit 0; }\nsqlite3 -bail \"$$BUGCUT_DB\" 'BEGIN; CREATE TABLE jobs_new(id INTEGER PRIMARY KEY, next INTEGER NOT NULL); INSERT INTO jobs_new SELECT id, next FROM jobs; DROP TABLE jobs; ALTER TABLE jobs_new RENAME TO jobs; PRAGMA user_version=4; COMMIT;'\n"
+        let r = check(sql, migrator, "--match 'NOT NULL constraint failed: jobs_new.next'")?
+        ended(r, 1)
+        want("size", size(r), "1/1")
+        want("kept numbers", line(r, "Kept numbers"), "user_version 3, application_id 9")
+        holds("the migrator on the case", before_and_after("NOT NULL constraint failed: jobs_new.next")?.1, "shown")
+    }
+}
+
+test "a parent that hides how programs end leads to no wrong answer" {
+    provide { std.sys.Host } {
+        // On Linux nobody learns an exit code while SIGCHLD is ignored, and that is handed down from the parent.
+        make("a.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES(1, 'y');")?
+        put("check.sh", "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'two' FROM t WHERE x = 'y'\"; exit 5\n")?
+        let r = sh("bash -c 'trap \"\" CHLD; exec \"$$BUGCUT\" a.db --check \"sh check.sh\" --match two'")?
+        if r.code == 1 { holds("problem", line(r, "Problem"), "ends with exit code 5") } else {
+            ended(r, 3)
+            holds("report", r.out, "the system doesn't say how your command ended")
+        }
+    }
+}
+
+test "bad input for --check" {
+    provide { std.sys.Host } {
+        make("a.db", "CREATE TABLE t(id INTEGER);")?
+        put("m.sql", "DROP TABLE nope;\n")?
+        for c in [("a.db --check true", "--match"), ("a.db --check true --match ''", "--match"), ("a.db --check true --match x --migration m.sql", "the migration itself fails")] {
+            let r = bugcut(c.0)?
+            if r.code != 2 { std.test.fail_msg("bugcut ${c.0}: exit code ${r.code}, wanted 2\n${r.out}${r.err}") }
+            holds("bugcut ${c.0}, stderr", r.err, c.1)
+        }
+    }
+}
+
+test "quoted names of indexes, views and constraints are no values" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE \"Items\"(\"Id\" INTEGER CONSTRAINT \"PK_Items\" PRIMARY KEY, \"Kind\" TEXT); CREATE UNIQUE INDEX \"IX_Items_Kind\" ON \"Items\"(\"Kind\"); INSERT INTO \"Items\" VALUES(1, 'SECRET'); CREATE VIEW \"All Items\" AS SELECT \"Kind\" AS \"Sort\" FROM \"Items\";"
+        let r = check(sql, "sqlite3 \"$$BUGCUT_DB\" \"SELECT 'an index' FROM sqlite_schema i, sqlite_schema v, \\\"Items\\\" WHERE i.name = 'IX_Items_Kind' AND v.type = 'view'\"\n", "--match 'an index'")?
+        ended(r, 1)
+        want("values in SQL", line(r, "Values in SQL"), "none")
+    }
+}

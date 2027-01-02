@@ -1,0 +1,138 @@
+/// `--migration`: a migration that fails or loses rows becomes a small case.
+namespace bugcut_tests
+
+const DOUBLES: str = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); CREATE TABLE other(id INTEGER PRIMARY KEY);"
+
+/// 98 users, 48 pairs of them with the same address.
+fn doubles() -> str { "$DOUBLES ${upto(98)} INSERT INTO users SELECT i, 'SECRET' || (i % 50) FROM n;" }
+
+const UNIQUE: str = "CREATE UNIQUE INDEX users_email ON users(email);\n"
+
+test "a migration that deletes every order shrinks to two tables and two rows" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("0042.sql", fixture("rebuild_users.sql")?)?
+        let r = bugcut("shop.db --migration 0042.sql")?
+        ended(r, 1)
+        want("size", size(r), "2/2/4")
+        want("the case", shown("case.sql")?, "0 of 1 orders left")
+        want("without the migration", shown_without_migration("case.sql")?, "1 of 1 orders left")
+        let text = read("case.sql")?
+        lacks("the case", text, "SECRET")
+        lacks("the case", text, "@example.com")
+    }
+}
+
+test "a unique index that cannot be created shrinks to two rows" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("0043.sql", "ALTER TABLE products ADD COLUMN sku TEXT;\nCREATE INDEX orders_user ON orders(user_id);\n$UNIQUE")?
+        let r = bugcut("shop.db --migration 0043.sql")?
+        ended(r, 1)
+        want("size", size(r), "1/2/1")
+        want("problem", line(r, "Problem"), "the migration fails: UNIQUE constraint failed: users.email")
+        want("where", line(r, "Where"), "statement 3, CREATE UNIQUE INDEX users_email ON users(email)")
+        want("the case", shown("case.sql")?, "UNIQUE constraint failed: users.email")
+    }
+}
+
+test "a typo shrinks to its statement" {
+    provide { std.sys.Host } {
+        let r = migrate(doubles(), "CREATE INDEX i ON other(id);\nALTRE TABLE users ADD x;\n", "")?
+        ended(r, 1)
+        want("size", size(r), "0/0/1")
+        want("problem", line(r, "Problem"), "the migration fails: near \"ALTRE\": syntax error")
+        want("the case", shown("case.sql")?, "near \"ALTRE\": syntax error")
+    }
+}
+
+test "a missing column shrinks to the statement that names it" {
+    provide { std.sys.Host } {
+        let r = migrate(doubles(), "CREATE INDEX i ON other(id);\nUPDATE users SET nope = 1;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration fails: no such column: nope")
+        want("size", size(r), "1/0/1")
+    }
+}
+
+test "a missing table shrinks to the statement that names it" {
+    provide { std.sys.Host } {
+        let r = migrate(doubles(), "CREATE INDEX i ON other(id);\nINSERT INTO nowhere SELECT * FROM users;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration fails: no such table: nowhere")
+        want("size", size(r), "0/0/1")
+        want("the case", shown("case.sql")?, "no such table: nowhere")
+    }
+}
+
+test "a migration that only adds things is no problem" {
+    provide { std.sys.Host } {
+        let r = migrate(doubles(), "ALTER TABLE users ADD COLUMN age INTEGER;\n", "")?
+        ended(r, 0)
+        holds("report", r.out, "No damage found")
+        want("files", sh("ls case.sql 2>/dev/null")?.out, "")
+    }
+}
+
+test "a DELETE that removes duplicates stays in front of the unique index" {
+    provide { std.sys.Host } {
+        // the DELETE keeps one address per team, so only the pair in two teams is left to break the index
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, team INTEGER); ${upto(400)} INSERT INTO users SELECT i, 'SECRET' || ((i + 1) / 2), 1 FROM n; INSERT INTO users VALUES(401, 'SECRETz', 1), (402, 'SECRETz', 2);"
+        let r = migrate(sql, "DELETE FROM users WHERE id NOT IN (SELECT min(id) FROM users GROUP BY email, team);\n$UNIQUE", "")?
+        ended(r, 1)
+        want("size", size(r), "1/2/2")
+        holds("the case", read("case.sql")?, "DELETE FROM users")
+        holds("the case", read("case.sql")?, "\"team\"")
+    }
+}
+
+test "letter case does not hide lost rows" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE Users(id INTEGER PRIMARY KEY, name TEXT); ${upto(400)} INSERT INTO Users SELECT i, iif(i > 10, NULL, 'SECRET') FROM n;"
+        let r = migrate(sql, "CREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT OR IGNORE INTO u2 SELECT * FROM Users;\nDROP TABLE Users;\nALTER TABLE u2 RENAME TO users;\n", "")?
+        ended(r, 1)
+        holds("problem", line(r, "Problem"), "deletes rows from Users (400 before, 10 after)")
+        want("size", size(r), "1/1/4")
+    }
+}
+
+test "a rebuild whose copy fails on one row keeps that row" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); ${upto(300)} INSERT INTO users SELECT i, iif(i = 222, NULL, 'SECRET' || i) FROM n;"
+        let r = migrate(sql, "CREATE TABLE u2(id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO u2 SELECT * FROM users;\n", "")?
+        ended(r, 1)
+        want("size", size(r), "1/1/2")
+        holds("the case", read("case.sql")?, "VALUES (1, NULL)")
+    }
+}
+
+test "the same input gives the same case" {
+    provide { std.sys.Host } {
+        let _ = migrate(doubles(), UNIQUE, "")?
+        let first = read("case.sql")?
+        let r = bugcut("a.db --migration m.sql -o again.sql")?
+        ended(r, 1)
+        want("second case", read("again.sql")?, first)
+    }
+}
+
+test "links that were broken before stay, and a cut breaks no other" {
+    provide { std.sys.Host } {
+        // ticket 7 has a missing creator, which is harmless here; ticket 3 has a missing project, which breaks the copy
+        let sql = "CREATE TABLE users(id INTEGER PRIMARY KEY); CREATE TABLE projects(id INTEGER PRIMARY KEY); CREATE TABLE tickets(id INTEGER PRIMARY KEY, created_by INTEGER REFERENCES users(id), assigned_to INTEGER REFERENCES users(id), project_id INTEGER REFERENCES projects(id)); ${upto(20)} INSERT INTO users SELECT i FROM n; INSERT INTO projects VALUES(1),(2),(3),(4),(5); ${upto(200)} INSERT INTO tickets SELECT i, iif(i = 7, 900, 1 + i % 20), 1 + (i + 3) % 20, iif(i = 3, 800, 1 + i % 5) FROM n;"
+        let r = migrate(sql, "CREATE TABLE t2(id INTEGER PRIMARY KEY, created_by INTEGER, assigned_to INTEGER REFERENCES users(id), project_id INTEGER REFERENCES projects(id));\nINSERT INTO t2 SELECT id, created_by, assigned_to, project_id FROM tickets;\nDROP TABLE tickets;\nALTER TABLE t2 RENAME TO tickets;\n", "")?
+        ended(r, 1)
+        want("problem", line(r, "Problem"), "the migration fails: FOREIGN KEY constraint failed")
+        let _ = sh("sed '/^-- the migration/,$$d' case.sql | sqlite3 before.db")?
+        want("broken links in the case", sh("sqlite3 before.db \"SELECT DISTINCT (SELECT \\\"from\\\" FROM pragma_foreign_key_list('tickets') WHERE id = c.fkid) FROM pragma_foreign_key_check c\"")?.out, "project_id\n")
+    }
+}
+
+test "a broken link in a table without a rowid shrinks to its row" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE projects(id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE tickets(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), note TEXT) WITHOUT ROWID; ${upto(50)} INSERT INTO projects SELECT i, 'SECRET' || i FROM n; ${upto(200)} INSERT INTO tickets SELECT i, iif(i = 55, 800, 1 + i % 50), 'SECRET' || i FROM n;"
+        let r = migrate(sql, "CREATE TABLE t2(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id));\nINSERT INTO t2 SELECT id, project_id FROM tickets;\n", "")?
+        ended(r, 1)
+        want("size", size(r), "2/1/2")
+    }
+}

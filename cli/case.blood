@@ -1,0 +1,160 @@
+/// The case: a SQL file that shows the problem in plain sqlite3. Everybody may read it, so it holds nothing real that it doesn't name.
+namespace bugcut
+
+pub const VERSION: str = "0.1.0"
+pub const SIGNATURE: str = "-- Made with bugcut "
+
+/// What the problem is.
+pub struct Story {
+    /// For the report, and for the header without anything about the original.
+    pub problem: Vec<str>
+    pub headline: str
+    pub blame: str
+    pub also: Vec<str>
+    /// How the command ends before the migration, when that is an error.
+    pub before: str
+    pub silent: Silent
+}
+
+/// Damage that SQLite says nothing about, so the case ends with a statement that shows it, but only while it is there.
+pub enum Silent { No, Rows { table: str }, Links { was: Link, link: Link }, Adrift { link: Link } }
+
+/// "person(team_id)"
+pub fn holder(l: Link) -> str { "${l.child}(${std.text.join(l.key.own, ", ")})" }
+
+/// Statements that could show the damage, the plainest first. The numbers in them are those of the case before its migration.
+fn closings(b: Before, silent: Silent) -> Vec<str> needs { sqlite.Lib } fails { sqlite.Error } {
+    match silent {
+        .No => []
+        .Rows { table } => {
+            let rows = b.grids.fold(0u64) { n, g => if g.table == table { g.rows.len() } else { n } }
+            let count = "SELECT count(*) || ${text(" of $rows $table left")} FROM"
+            // The second one when the migration makes a temporary table of the same name.
+            ["$count ${ident(table)};", "$count main.${ident(table)};"]
+        }
+        .Links { was, link } => {
+            let db = sqlite.open(":memory:")?
+            let _ = sqlite.query(db, sql_of(b))?
+            let rows = links(db)?.fold(0u64) { n, l => if same_link(l, link) { l.rows } else { n } }
+            let before = keys(db, link.child)?
+            sqlite.close(db)
+            let k = link.key.clone()
+            let out: Vec<str> = []
+            if alike(was.key.parent, k.parent) && same_names(was.key.theirs, k.theirs) {
+                out.push("SELECT count(*) || ${text(" of $rows links from ${holder(link)} to ${k.parent} left")} FROM ${ident(link.child)} c WHERE EXISTS (SELECT 1 FROM ${ident(k.parent)} p WHERE ${meets(k)});")
+            }
+            // The migration may point the key somewhere else, or change a type. So this one asks SQLite, which follows the key as it is:
+            // the one at the same place among those that start with the same column.
+            let place: u64 = 0
+            for o in before { if same_names(o.own, k.own) && o.nth == k.nth { break }; if alike(o.own[0], k.own[0]) { place += 1 } }
+            let child = text(link.child)
+            out.push("SELECT ((SELECT count(*) FROM main.${ident(link.child)} c WHERE ${filled(k)}) - (SELECT count(*) FROM pragma_foreign_key_check($child, 'main') WHERE fkid = (SELECT id FROM pragma_foreign_key_list($child, 'main') WHERE seq = 0 AND \"from\" = ${text(k.own[0])} ORDER BY id DESC LIMIT 1 OFFSET $place))) || ${text(" of $rows links from ${holder(link)} left")};")
+            out
+        }
+        // An INSERT would also fail for other reasons, such as a NOT NULL column. So the schema has to say it.
+        .Adrift { link } => ["SELECT ${text("${holder(link)} points at ")} || \"table\" || ', which is gone' FROM pragma_foreign_key_list(${text(link.child)}) WHERE seq = 0 AND \"from\" = ${text(link.key.own[0])} AND \"table\" = ${text(link.key.parent)} AND lower(\"table\") NOT IN (SELECT lower(name) FROM sqlite_master WHERE type = 'table');"]
+    }
+}
+
+/// The statement at the end of the case. Each candidate is tried in the case itself: without the migration it has to say that all is
+/// well, and with it something else.
+pub fn closing(b: Before, steps: Vec<Step>, mode: Mode, silent: Silent, run: Run) -> str needs { Machine } fails { sqlite.Error, End } {
+    let all = closings(b, silent)?
+    if all.len() == 0 { return "" }
+    for sql in all { if is_well(prints(b, [], mode, sql, run)) == .Some(true) && is_well(prints(b, steps, mode, sql, run)) == .Some(false) { return sql.clone() } }
+    fail End { code: 3, why: "Inconclusive: no statement shows the damage in the finished case" }
+}
+
+/// Nothing at all, or all of them, as in "3 of 3 orders left". `.None` when there was no answer.
+fn is_well(said: Option<str>) -> Option<bool> {
+    if said is .Some(s) { let w = s.split(" "); .Some(s.is_empty() || (w.len() > 2 && w[1] == "of" && w[0] == w[2])) } else { .None }
+}
+
+/// What a query prints in the case after these statements, on the same connection, as in the sqlite3 shell.
+fn prints(b: Before, steps: Vec<Step>, mode: Mode, sql: str, run: Run) -> Option<str> needs { Machine } {
+    if !built(b, run) { return .None }
+    let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { .. } => return .None }
+    busy(run, db, run.limit)
+    let seen = nothing_seen(false)
+    let out: Option<str> = try {
+        let bad: Option<(str, u64)> = if steps.len() > 0 { migrate(db, steps, mode, false, mut seen) { _ => {} }? } else { .None }
+        let rows = sqlite.query(db, sql)?
+        if bad is .Some(_) { .None } else { .Some(if rows.len() == 0 { "" } else { rows[0][0].clone() }) }
+    } catch { sqlite.Error { .. } => .None }
+    let _ = idle(run)
+    sqlite.close(db)
+    out
+}
+
+/// Everything that a finished run knows.
+pub struct Found {
+    pub story: Story
+    pub has_migration: bool
+    pub changes: Changes
+    pub closing: str
+    pub mode: Mode
+    pub size_before: (u64, u64, u64)
+    pub before: Before
+    pub steps: Vec<Step>
+    pub kept: Kept
+    /// Every value that still stands in SQL, with its place.
+    pub in_sql: Vec<str>
+}
+
+pub fn listed(xs: Vec<str>) -> str { if xs.len() == 0 { "none" } else { std.text.join(xs, ", ") } }
+
+/// On one line and without control characters. After a line break in a name the sqlite3 shell would read the rest of a comment as
+/// a command of its own, and a terminal follows escape sequences.
+pub fn flat(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        // U+0080 to U+009F are control characters too, two bytes each.
+        let two = b[i] == 194 && i + 1 < b.len() && b[i + 1] >= 128 && b[i + 1] < 160
+        out.push_byte(if two || b[i] < 32 || b[i] == 127 { ' ' } else { b[i] })
+        i += if two { 2 } else { 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn acts(s: Step) -> bool { s.makes_piece.starts_with("view ") || s.makes_piece.starts_with("trigger ") }
+
+pub fn case_text(f: Found) -> str needs { sqlite.Lib } {
+    let out = "$SIGNATURE$VERSION and SQLite ${sqlite.version()}.\n-- ${flat(f.story.headline)}\n-- Columns that still hold real values: ${flat(listed(f.kept.real))}\n-- Columns whose made-up values keep the real shape: ${flat(listed(f.kept.shape))}\nPRAGMA foreign_keys=OFF;\n${sql_of(f.before)}"
+    if f.steps.len() > 0 {
+        let body = std.text.join(f.steps.map { s => s.sql.clone() }, "\n")
+        // The sqlite3 shell doesn't trust the schema as an app's SQLite does: it refuses some functions and tables there.
+        let trusts = (f.before.pieces.any { p => acts(step_of(0, p)) }) || (f.steps.any { s => acts(s) })
+        out.push("-- the migration\nPRAGMA legacy_alter_table=OFF;\n${if trusts { "PRAGMA trusted_schema=ON;\n" } else { "" }}PRAGMA foreign_keys=${if f.mode.foreign_keys { "ON" } else { "OFF" }};\n")
+        out.push(if f.mode.one { "BEGIN;\n$body\nCOMMIT;\n" } else { "$body\n" })
+    }
+    if !f.closing.is_empty() { out.push("-- what it shows\n${f.closing}\n") }
+    out
+}
+
+/// Values in the SQL of the case. `names` are those that were in it before and during its migration, so a quoted name is no
+/// value.
+pub fn listed_values(b: Before, steps: Vec<Step>, names: Vec<str>) -> Vec<str> {
+    let known = names.clone()
+    // The statement that fails may make something that never came to be.
+    for s in steps { known.push(s.makes.clone()); known.push(s.makes_piece[(s.makes_piece.find(" ") ?? 0)..s.makes_piece.len()].trim().clone()) }
+    let out: Vec<str> = []
+    for g in b.grids { note(mut out, values_in(g.sql, known), "table ${g.table}") }
+    for p in b.pieces { note(mut out, values_in(p, known), step_of(0, p).makes_piece) }
+    for i in 0..steps.len() { note(mut out, values_in(steps[i].sql, known), "statement ${i + 1} of the case") }
+    out
+}
+
+/// Each value once, with every place where it stands.
+fn note(mut out: Vec<str>, values: Vec<str>, place: str) {
+    for v in values {
+        if (out.find_index { o => o.starts_with("$v in ") }) is .Some(i) { out[i] = "${out[i]}, $place" } else { out.push("$v in $place") }
+    }
+}
+
+/// May bugcut write here? Only where nothing is, or over a case of its own.
+pub fn may_write(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return true }
+    (std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }).starts_with(SIGNATURE)
+}

@@ -1,0 +1,106 @@
+/// Gets a private copy of the original, which is only read.
+namespace bugcut
+
+/// Ends the run early: exit code 2 (bad input, or bugcut can't run) or 3 (no clear answer).
+pub struct End { pub code: u8, pub why: str }
+
+/// Removes a database with everything that SQLite may keep beside it.
+pub fn clear(path: str) needs { std.sys.Fs } {
+    for end in ["", "-journal", "-wal", "-shm"] { let _ = try std.sys.Fs.remove_tree("$path$end") }
+}
+
+/// Copies the database at `given` to `to` and opens the copy.
+pub fn copy_original(run: Run, given: str, to: str) -> sqlite.Db needs { Machine } fails { End } {
+    // SQLite keeps -wal and -shm beside the real file, not beside a link to it.
+    let path = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => fail End { code: 2, why: "cannot read $given" } }
+    let wal = is_wal(path) catch { std.sys.IoError { .. } => fail End { code: 2, why: "cannot read $given" } }
+    // Opening a WAL database that lacks one of its two files makes that file, beside the original.
+    let whole = !wal || (exists("$path-shm") && exists("$path-wal"))
+    if whole {
+        let left_over = try { return through_sqlite(run, path, to)? } catch {
+            // 776: a killed program left a journal, and undoing its half-done work would write to the original.
+            sqlite.Error { message, code } => if code == 776 { true } else if code % 256 == 5 { fail End { code: 2, why: "the database is busy: another program is writing to it" } } else { fail End { code: 2, why: trouble(given, message, code) } }
+            _ => ?
+        }
+        if left_over { clear(to) }
+    }
+    let ends: Vec<str> = [""]
+    let side = if wal { "-wal" } else { "-journal" }
+    if exists("$path$side") { ends.push(side.clone()) }
+    // The same bytes twice mean that the copy shows one single moment: a program with exclusive locking may write right now.
+    for again in [false, true] {
+        for e in ends {
+            let same = transfer(run, "$path$e", "$to$e", again) catch { std.sys.IoError { .. } => false }
+            if !same { fail End { code: if stopped(run) { 3 } else { 2 }, why: if stopped(run) { "stopped" } else { "the database changed while it was being copied" } } }
+        }
+    }
+    if exists("$path$side") != (ends.len() == 2) { fail End { code: 2, why: "the database changed while it was being copied" } }
+    try {
+        let db = sqlite.open(to)?
+        let bad = damage(db)?
+        if !bad.is_empty() { fail End { code: 2, why: trouble(given, bad, 11) } }
+        let _ = sqlite.query(db, "PRAGMA journal_mode=DELETE")?
+        db
+    } catch {
+        sqlite.Error { message, code } => fail End { code: 2, why: trouble(given, message, code) }
+        _ => ?
+    }
+}
+
+/// What is wrong with the file itself, or "". A NULL in a NOT NULL column or a full-text index that lags behind its table is how the
+/// original is, and may be the bug.
+pub fn damage(db: sqlite.Db) -> str needs { sqlite.Lib } fails { sqlite.Error } {
+    for r in sqlite.query(db, "PRAGMA quick_check")? { if r[0].contains("*** in database") { return r[0].split("\n")[0].clone() } }
+    ""
+}
+
+/// SQLite's own message for a database, with the damaged ones in plain words. 11 is a damaged file.
+pub fn trouble(path: str, message: str, code: i32) -> str { if code % 256 == 11 { "the database is damaged: $message" } else { "$path: $message" } }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Byte 18 of the header says how the database writes: 2 is WAL.
+fn is_wal(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    let n = std.sys.Fs.read_at(fd, 18, 1, mut head) catch { std.sys.IoError { .. } => 0 }
+    std.sys.Fs.close(move fd)?
+    n == 1 && head.view_of()[0] == 2
+}
+
+fn through_sqlite(run: Run, path: str, to: str) -> sqlite.Db needs { Machine } fails { sqlite.Error, End } {
+    let from = sqlite.open_original(path)?
+    let db = sqlite.open(to) catch { e => { sqlite.close(from); fail e } }
+    let why: Option<sqlite.Error> = try { sqlite.copy(from, db) { !stopped(run) }?; .None } catch { e => .Some(e) }
+    sqlite.close(from)
+    if why is .Some(e) {
+        sqlite.close(db)
+        if stopped(run) { fail End { code: 3, why: "stopped" } }
+        fail sqlite.Error { message: e.message.clone(), code: e.code }
+    }
+    let _ = sqlite.query(db, "PRAGMA journal_mode=DELETE")?
+    db
+}
+
+/// Copies a file in pieces, or with `compare` looks whether both are still the same. False when they aren't, or after a signal.
+fn transfer(run: Run, from: str, to: str, compare: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.open(from, .Read)?
+    let b = std.sys.Fs.open(to, if compare { .Read } else { .Truncate }) catch { e => { std.sys.Fs.close_quiet(move a); fail e } }
+    let at: u64 = 0
+    let good = true
+    while good {
+        let piece = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(a, at, 1048576, mut piece) catch { std.sys.IoError { .. } => { good = false; 0 } }
+        if compare {
+            let other = std.bytes.Bytes.new()
+            let m = std.sys.Fs.read_at(b, at, 1048576, mut other) catch { std.sys.IoError { .. } => n + 1 }
+            if n != m || piece.view_of() != other.view_of() { good = false }
+        } else if n > 0 { std.sys.Fs.write_all(b, piece.view_of()) catch { std.sys.IoError { .. } => { good = false } } }
+        if n == 0 { break }
+        at += n
+        if stopped(run) { good = false }
+    }
+    std.sys.Fs.close_quiet(move a)
+    std.sys.Fs.close_quiet(move b)
+    good
+}

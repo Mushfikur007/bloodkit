@@ -1,0 +1,360 @@
+/// One whole run, from the copy of the original to the finished case. It happens in the working thread.
+namespace bugcut
+
+/// What the user asked for.
+pub struct Ask {
+    pub db: str
+    pub migration: Option<str>
+    pub command: Option<Command>
+    pub out: str
+    /// Seconds, when the user set a limit.
+    pub timeout: Option<u64>
+    pub foreign_keys: bool
+    pub no_transaction: bool
+}
+
+pub struct Answer { pub code: u8, pub out: str, pub err: str }
+
+const SECOND: u64 = 1000000000
+
+fn progress(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bugcut: $what") }
+
+pub fn investigate(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } {
+    try { find(ask, mut run)? } catch {
+        End { code, why } => if code == 0 || (code == 3 && why != "stopped") { Answer { code, out: "$why\n", err: "" } } else { Answer { code, out: "", err: why.clone() } }
+        sqlite.Error { message, code } => if stopped(run) { Answer { code: 3, out: "", err: "stopped" } } else { Answer { code: 2, out: "", err: trouble(ask.db, message, code) } }
+        std.sys.IoError { path, .. } => Answer { code: 2, out: "", err: "cannot read or write $path" }
+    }
+}
+
+/// Reads the migration file and splits it. Fails for a file that bugcut can't or won't run.
+fn read_migration(path: str, ask: Ask, mut mode: Mode) -> Vec<Step> needs { Machine } fails { End } {
+    let file = std.sys.Fs.read_text(path) catch { _ => fail End { code: 2, why: "cannot read $path" } }
+    if file.contains("\0") { fail End { code: 2, why: "$path holds a NUL, so it is no SQL file in UTF-8" } }
+    let (up, mark) = marks(unix(file))
+    if ask.no_transaction { mode.one = false; mode.why = "no transaction (--no-transaction)" } else if mark is .Some(m) { mode.one = false; mode.why = "no transaction ($m)" }
+    let steps: Vec<Step> = []
+    for part in sqlite.split(up) {
+        let sql = bare(part)
+        if sql.is_empty() || sql == ";" { continue }
+        if !sql.ends_with(";") { sql.push(";") }   // a comment that is never closed took it along
+        steps.push(step_of(steps.len() + 1, sql))
+    }
+    for s in steps {
+        let first = if s.words.len() > 0 { s.words[0].clone() } else { "" }
+        // The sqlite3 shell would run such a line itself, also when somebody loads the case.
+        if s.sql.starts_with(".") || s.sql.starts_with("#") { fail End { code: 2, why: "$path holds a command of the sqlite3 shell, which is no SQL: ${one_line(s.sql.split("\n")[0])}" } }
+        let call = shell_call(s)
+        if !call.is_empty() { fail shell_end("the migration", call) }
+        if first == "attach" { fail End { code: 2, why: "the migration opens another database with ATTACH, which could change it: ${one_line(s.sql)}" } }
+        if first == "vacuum" && s.words.contains("into") { fail End { code: 2, why: "the migration writes the data to another file with VACUUM INTO: ${one_line(s.sql)}" } }
+        if mode.one && one_of("begin commit end rollback", first) { fail End { code: 2, why: "the migration manages its own transaction (${one_line(s.sql)}). If its tool runs it that way, use --no-transaction" } }
+        if mode.one && s.pragma && s.words.contains("foreign_keys") && s.words.len() > 2 && mode.idle.is_empty() { mode.idle = one_line(s.sql) }
+    }
+    steps
+}
+
+/// Does the schema itself work when double quotes may hold names only? Needs no rows.
+fn schema_names_only(base: sqlite.Db) -> bool needs { sqlite.Lib } {
+    let db = sqlite.open(":memory:") catch { sqlite.Error { .. } => return false }
+    sqlite.names_only(db)
+    let works = try {
+        for t in tables(base)? { let _ = sqlite.query(db, t.sql)? }
+        for p in pieces(base)? { let _ = sqlite.query(db, p.sql)? }
+        true
+    } catch { sqlite.Error { .. } => false }
+    sqlite.close(db)
+    works
+}
+
+fn shell_end(who: str, f: str) -> End { End { code: 2, why: "$who calls $f(), which belongs to the sqlite3 shell. Whoever loads the case could run it" } }
+
+/// No table, view, trigger or index of this database may call a function of the sqlite3 shell.
+fn no_shell_calls(db: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error } {
+    let all = tables(db)?.map { t => ("table ${t.name}", t.sql.clone()) }
+    all.append_move(pieces(db)?.map { p => (p.name.clone(), p.sql.clone()) })
+    for a in all { let f = shell_call(step_of(0, a.1)); if !f.is_empty() { fail shell_end(a.0, f) } }
+}
+
+/// SQLite looked for one of these functions and has none. If no words of the schema call it, the migration does, hidden in a text.
+fn missed(message: str, base: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error } {
+    for f in SHELL_FUNCTIONS.split(" ") { if message.lower() == "no such function: $f" { no_shell_calls(base)?; fail shell_end("the migration", f) } }
+}
+
+fn unclear(why: str) -> End { End { code: 3, why: "Inconclusive: ${flat(why)}" } }
+
+fn check_stop(run: Run) fails { End } {
+    if run.stuck { fail End { code: 2, why: "cannot write in the temporary folder ${run.room}. Is the disk full?" } }
+    if stopped(run) { fail End { code: 3, why: "stopped" } }
+}
+
+/// Runs the migration once on a full copy. Nothing limits its time.
+fn full_run(base: sqlite.Db, steps: Vec<Step>, mode: Mode, follow: Follow, run: Run) -> (Outcome, Changes) needs { Machine } fails { sqlite.Error, std.sys.IoError, End } {
+    let db = clone_of(base, "${run.room}/work.db")?
+    busy(run, db, 0)
+    let got: Result<(Outcome, Changes), sqlite.Error> = try {
+        let o = rehearse(db, steps, mode, follow)?
+        let c = if o.error.is_empty() { changes(db, "${run.room}/base.db", o.losses)? } else { nothing_changed() }
+        (o, c)
+    }
+    let _ = idle(run)
+    sqlite.close(db)
+    check_stop(run)?
+    got?
+}
+
+/// The limit for each try and each run of the command, after a first full run of the migration that took this long.
+fn limit_of(asked: Option<u64>, first: u64) -> u64 { if asked is .Some(s) { s * SECOND } else { std.num.max(60 * SECOND, 2 * first) } }
+
+/// What the full copy showed: how a try has to show it, which statements may be repairs, and what to tell.
+struct Lead { probe: Probe, acted: Vec<Act>, mode: Mode, story: Story }
+
+fn find(ask: Ask, mut run: Run) -> Answer needs { Machine, std.sys.Stdio } fails { End, sqlite.Error, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    keep_foreign_files(ask.out)?
+    let mode = Mode { one: true, foreign_keys: ask.foreign_keys, names_only: true, why: "one transaction (the default)", idle: "" }
+    let steps: Vec<Step> = if ask.migration is .Some(path) { read_migration(path, ask, mut mode)? } else { [] }
+    progress("copying ${ask.db}")
+    let base = copy_original(run, ask.db, "${run.room}/base.db")?
+    mode.names_only = schema_names_only(base)
+    let all = tables(base)?
+    let size_before = (all.len(), all.fold(0u64) { n, t => n + count(base, t.name) }, steps.len())
+    run.limit = limit_of(ask.timeout, 0)
+    let full: Outcome = Outcome { error: "", at: 0, keys: [], owed: 0, losses: [], broken: [], gone: [], seen: nothing_seen(false) }
+    let changed = nothing_changed()
+    if ask.migration is .Some(_) {
+        progress("running the migration on the full copy")
+        let clock = std.perf.now_ns()
+        let (first, then) = full_run(base, steps, mode, .Tables, run)?
+        full = first
+        changed = then
+        run.limit = limit_of(ask.timeout, std.perf.now_ns() - clock)
+        if is_jammed(full.error) { run.stuck = true; check_stop(run)? }
+        if full.error == "database disk image is malformed" { let bad = damage(base)?; if !bad.is_empty() { fail End { code: 2, why: trouble(ask.db, bad, 11) } } }
+        if full.error == OPEN { fail End { code: 2, why: "$OPEN, so nothing that it does would stay" } }
+        if mode.names_only && full.error.contains("no such column") {
+            // Does the migration count on double-quoted text? Then a missing name is no error to the user's SQLite.
+            let loose = mode.clone()
+            loose.names_only = false
+            let (again, after) = full_run(base, steps, loose, .Tables, run)?
+            if again.error != full.error || again.at != full.at { full = again; changed = after; mode = loose }
+        }
+        missed(full.error, base)?
+        // Following the links costs more, so only a run that lost nothing else does it.
+        if ask.command is .None && full.losses.len() == 0 && full.broken.len() > 0 { full = full_run(base, steps, mode, .Links, run)?.0 }
+    }
+    let lead = if ask.command is .Some(command) { ask_the_user(base, command, ask.migration is .Some(_), steps, full, changed, mode, mut run)? } else { blame_the_migration(steps, full, mode) }
+    let Lead { probe, acted, mode: how, story } = move match move lead { .Some(l) => l, .None => return Answer { code: 0, out: all_well("No damage found", mode, changed), err: "" } }
+    // What stands behind the failing statement never ran.
+    let ran = if full.error.is_empty() || full.at == 0 { steps.clone() } else { steps.filter { s => s.n <= full.at } }
+    progress("cutting")
+    let (small, first) = start_small(base, ran, mut probe, mut story, mut run)?
+    let left = cut_down(small, first, acted, probe, mut run)?
+    check_stop(run)?   // else a view that was still to be cut gets the blame
+    no_shell_calls(small)?
+    let b = before(small)?
+    sqlite.close(small)
+    let kept = swap(mut b, left, probe, mut run)
+    check_stop(run)?
+    for _ in 0..3 { if !text_shows(b, left, probe, mut run) { check_stop(run)?; fail unclear("the problem doesn't show in a new database that is made from the case") } }
+    let in_sql = listed_values(b, left, names_in(b, left, how, mut run)?)
+    let last = closing(b, left, how, story.silent, run)?
+    check_stop(run)?
+    let found = Found { story, has_migration: ask.migration is .Some(_), changes: changed, closing: last, mode: how, size_before, before: b, steps: left, kept, in_sql }
+    // Looked at again: something may have been put there meanwhile.
+    keep_foreign_files(ask.out)?
+    std.sys.write_text(ask.out, case_text(found))?
+    Answer { code: 1, out: report(found, run, (std.perf.now_ns() - started) / 1000000, ask.out), err: "" }
+}
+
+/// Every name in the case, before and during its migration.
+fn names_in(b: Before, left: Vec<Step>, mode: Mode, mut run: Run) -> Vec<str> needs { Machine } fails { sqlite.Error } {
+    let seen = nothing_seen(true)
+    if !built(b, run) { return [] }
+    let db = sqlite.open("${run.room}/work.db")?
+    look_around(db, mut seen)
+    sqlite.close(db)
+    let _ = apply(left, mode, false, mut seen, mut run)
+    seen.names.clone()
+}
+
+fn keep_foreign_files(path: str) needs { std.sys.Fs } fails { End } {
+    let folder = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if !(std.sys.Fs.exists(if folder.is_empty() { "." } else { folder }) ?? false) { fail End { code: 2, why: "the folder of $path doesn't exist" } }
+    if !may_write(path) { fail End { code: 2, why: "$path exists and bugcut didn't write it. Choose another file with -o" } }
+}
+
+fn at_step(steps: Vec<Step>, n: u64) -> str { if n == 0 { "COMMIT" } else { "statement $n, ${one_line(steps[n - 1].sql)}" } }
+
+/// `--migration` alone: the damage that the full run did, or none.
+fn blame_the_migration(steps: Vec<Step>, full: Outcome, mode: Mode) -> Option<Lead> {
+    let story = Story { problem: [], headline: "The migration fails.", blame: "", also: [], before: "", silent: .No }
+    // Only what ran before the problem can be a repair of it.
+    let end: u64 = 0
+    if !full.error.is_empty() {
+        story.problem = ["the migration fails: ${full.error}"]
+        story.blame = if full.owed == 0 { at_step(steps, full.at) } else { "${at_step(steps, full.at)}, because of ${at_step(steps, full.owed)}" }
+        end = if full.at == 0 { steps.len() + 1 } else { full.at }
+    } else if full.losses.len() > 0 {
+        let loss = full.losses[0].clone()
+        story.problem = ["the migration deletes rows from ${loss.table} (${grouped(loss.before)} before, ${grouped(loss.after)} after)", "If that is intended, describe the bug with --check instead"]
+        story.headline = "The migration deletes rows from ${loss.table}."
+        story.blame = at_step(steps, loss.at)
+        story.also = full.losses.slice(1, full.losses.len()).map { l => "${l.table} (${grouped(l.before)} before, ${grouped(l.after)} after)" }
+        story.also.append_move(full.broken.map { b => link_harm(b) })
+        story.silent = .Rows { table: loss.table.clone() }
+        end = loss.at
+    } else if full.broken.len() > 0 {
+        let b = full.broken[0].clone()
+        story.problem = [if b.adrift { "the migration leaves ${holder(b.link)} pointing at ${b.link.key.parent}, which is gone" } else { "the migration breaks ${link_harm(b)}" }]
+        story.headline = if b.adrift { "The migration leaves ${holder(b.link)} pointing at ${b.link.key.parent}, which is gone." } else { "The migration breaks links from ${holder(b.link)} to ${b.was.key.parent}." }
+        story.blame = at_step(steps, b.at)
+        story.also = full.broken.slice(1, full.broken.len()).map { o => link_harm(o) }
+        story.silent = if b.adrift { .Adrift { link: b.link.clone() } } else { .Links { was: b.was.clone(), link: b.link.clone() } }
+        end = b.at
+    } else { return .None }
+    .Some(Lead { probe: .Damage { want: full.clone(), mode: mode.clone() }, acted: full.seen.acted.filter { a => a.n < end }, mode: mode.clone(), story })
+}
+
+fn link_harm(b: Broken) -> str {
+    if b.adrift { "${holder(b.link)} points at ${b.link.key.parent}, which is gone" } else { "links from ${holder(b.link)} to ${b.was.key.parent} (${grouped(b.before)} before, ${grouped(b.after)} after)" }
+}
+
+/// `--check`: runs the command on full copies.
+fn ask_the_user(base: sqlite.Db, command: Command, with_migration: bool, steps: Vec<Step>, full: Outcome, changed: Changes, mode: Mode, mut run: Run) -> Option<Lead> needs { Machine, std.sys.Stdio } fails { End, sqlite.Error, std.sys.IoError } {
+    if !full.error.is_empty() { fail End { code: 2, why: "the migration itself fails (${full.error}). Shrink that first, with --migration alone" } }
+    progress("running your command on the full copy")
+    let seen = nothing_seen(true)
+    let ends: Vec<std.sys.Exit> = []
+    let quiet: Vec<(std.sys.Exit, str)> = []
+    for _ in 0..3 {
+        sqlite.close(clone_of(base, "${run.room}/work.db")?)
+        seen = nothing_seen(true)
+        let why = apply(steps, mode, false, mut seen, mut run)
+        check_stop(run)?
+        if !why.is_empty() { fail unclear("the migration worked once and then failed: $why") }
+        match ask(command, mut run) {
+            .Shown { end } => { if end is .Unknown { fail unclear("the system doesn't say how your command ended") }; ends.push(end) }
+            .Quiet { end, err } => quiet.push((end, err))
+            .Late => fail late_end(run)
+        }
+        check_stop(run)?
+    }
+    if ends.len() == 0 {
+        if !(quiet.all { q => q.0 == quiet[0].0 }) { fail unclear("3 runs did not agree") }
+        let End { code, why } = silence(command, quiet[0].0, quiet[0].1)
+        fail End { code, why: if code == 0 && with_migration { all_well(why, mode, changed).trim() } else { why } }
+    }
+    if ends.len() < 3 || !(ends.all { e => e == ends[0] }) { fail unclear("3 runs did not agree") }
+    let guard: Option<Guard> = .None
+    if with_migration { guard = .Some(before_migration(base, command, ends[0], mut run)?) } else {
+        // A file, so a command that copies it finds one.
+        clear("${run.room}/work.db")
+        std.sys.write_text("${run.room}/work.db", "")?
+        if ask(command, mut run) is .Shown { end } { if end == ends[0] { fail unclear("it also shows on an empty database, so this data is not the cause") } }
+    }
+    run.late = 0   // none of these runs was a try
+    let story = Story { problem: ["your command prints \"${command.text}\" and ${ending(ends[0])}"], headline: "A command showed the problem. It isn't part of this file.", blame: "", also: [], before: "", silent: .No }
+    if guard is .Some(g) { if !(g.end is .Code { code: 0 }) { story.before = ending(g.end) } }
+    .Some(Lead { probe: .Command { command: command.clone(), end: ends[0], mode: mode.clone(), full: seen.clone(), guard }, acted: seen.acted.clone(), mode: mode.clone(), story })
+}
+
+/// The text never showed. A command that couldn't run, or that nobody knows about, hasn't looked either.
+fn silence(command: Command, end: std.sys.Exit, err: str) -> End {
+    let first = err.split("\n")[0].clone()
+    match end {
+        .Code { code } if code == 126 || code == 127 => unclear("your command could not run (exit code $code): $first")
+        .Unknown => unclear("the system doesn't say how your command ended")
+        _ => {
+            let how = if end is .Code { code: 0 } { "" } else { ". It ${ending(end)}" }
+            End { code: 0, why: "No problem found: your command didn't print \"${flat(command.text)}\" in any of 3 runs$how" }
+        }
+    }
+}
+
+fn late_end(run: Run) -> End { if stopped(run) { End { code: 3, why: "stopped" } } else { unclear("your command hit the time limit of ${run.limit / SECOND} s") } }
+
+/// Three runs before the migration: they may not show the bug, and they have to end alike.
+fn before_migration(base: sqlite.Db, command: Command, end: std.sys.Exit, mut run: Run) -> Guard needs { Machine } fails { End, sqlite.Error, std.sys.IoError } {
+    let calm: Vec<std.sys.Exit> = []
+    let loud = false
+    let there: u64 = 0
+    for _ in 0..3 {
+        sqlite.close(clone_of(base, "${run.room}/work.db")?)
+        match ask(command, mut run) {
+            .Shown { end: now } => if now == end { there += 1 }
+            .Quiet { end: now, err } => { calm.push(now); loud = loud || !err.is_empty() }
+            .Late => fail late_end(run)
+        }
+        check_stop(run)?
+    }
+    if there == 3 { fail End { code: 3, why: "Already there: the bug shows before the migration too. Leave out --migration" } }
+    if calm.len() == 0 { fail unclear("before the migration your command prints the text too, but it ends differently there. An error message may be quoting it") }
+    if calm.len() < 3 || !(calm.all { e => e == calm[0] }) { fail unclear("3 runs before the migration did not agree") }
+    Guard { end: calm[0], loud, calm: 0, there: 0 }
+}
+
+/// Does the command say this after statement `upto` on a copy of `base`?
+fn says(base: sqlite.Db, upto: u64, there: bool, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    if stopped(run) { return false }
+    sqlite.close(clone_of(base, "${run.room}/work.db") catch { sqlite.Error { .. } | std.sys.IoError { .. } => return false })
+    agrees(Point { upto, there }, steps, probe, mut run)
+}
+
+/// Which statement brings the bug on this copy? Goes back from the end to the last point where the command found nothing,
+/// then forward to where the bug shows. Both are numbers of statements.
+fn brought(base: sqlite.Db, steps: Vec<Step>, probe: Probe, mut run: Run) -> (u64, u64) needs { Machine } {
+    let last = steps[steps.len() - 1].n
+    let calm = last - 1
+    while calm > 0 && !says(base, calm, false, steps, probe, mut run) { calm -= 1 }
+    let there = calm + 1
+    while there < last && !says(base, there, true, steps, probe, mut run) { there += 1 }
+    (calm, there)
+}
+
+/// Does the problem show in this copy as it is? In a sample every virtual table is empty, so a trigger that keeps a full-text index
+/// up to date fails there. If the problem doesn't need such triggers, they go first. Answers the statements that are left then.
+fn shows_here(db: sqlite.Db, steps: Vec<Step>, probe: Probe, mut run: Run) -> Option<Vec<Step>> needs { Machine } fails { sqlite.Error } {
+    if holds(db, "", steps, probe, mut run) { return .Some(steps.clone()) }
+    let (ps, made) = on_virtual(db, steps)?
+    let rest = undropped(steps, ps).filter { s => !made.contains(s.n) }
+    if ps.len() == 0 { return if made.len() > 0 && holds(db, "", rest, probe, mut run) { .Some(rest) } else { .None } }
+    if try_cut(db, drops(ps), rest, probe, mut run) { .Some(rest) } else { .None }
+}
+
+/// The first sample that shows the problem, or the full copy, with the statements that are left. With a migration and a command it
+/// also has to blame the same statement as the full copy, which then goes into `probe` and `story`. Closes what it doesn't return.
+fn start_small(base: sqlite.Db, steps: Vec<Step>, mut probe: Probe, mut story: Story, mut run: Run) -> (sqlite.Db, Vec<Step>) needs { Machine } fails { End, sqlite.Error } {
+    let search = steps.len() > 0 && probe is .Command { guard: .Some(_), .. }
+    for k in [1u64, 10, 100] {
+        busy(run, base, 0)
+        let made: Result<sqlite.Db, sqlite.Error> = try sample(base, "${run.room}/sample$k.db", k)
+        let _ = idle(run)
+        let small = match move made { .Ok(db) => db, .Err(e) => { missed(e.message, base)?; fail e } }
+        let found = shows_here(small, steps, probe, mut run)?
+        let good = found is .Some(_)
+        if found is .Some(left) { if search && left.len() > 0 {
+            let (calm, there) = brought(small, left, probe, mut run)
+            good = (calm == 0 || says(base, calm, false, steps, probe, mut run)) && (there == steps.len() || says(base, there, true, steps, probe, mut run))
+            if good { blame(mut probe, mut story, steps, calm, there) }
+        } }
+        check_stop(run)?
+        if good { if found is .Some(left) { sqlite.close(base); return (small, left.clone()) } }
+        sqlite.close(small)
+    }
+    let has_virtual = tables(base)?.any { t => t.is_virtual }
+    empty_virtual(base)?
+    let left: Vec<Step> = shows_here(base, steps, probe, mut run)? ?? {
+        check_stop(run)?
+        fail unclear(if has_virtual { "the problem needs the rows of a virtual table, such as a full-text index, and those can't be cut" } else { "the problem didn't show again" })
+    }
+    if search && left.len() > 0 { let (calm, there) = brought(base, left, probe, mut run); check_stop(run)?; blame(mut probe, mut story, steps, calm, there) }
+    (base, left)
+}
+
+fn blame(mut probe: Probe, mut story: Story, steps: Vec<Step>, calm: u64, there: u64) {
+    story.blame = if calm + 1 == there { at_step(steps, there) } else { "statements ${calm + 1} to $there, ${one_line(steps[calm].sql)} to ${one_line(steps[there - 1].sql)}" }
+    if probe is .Command { command, end, mode, full, guard: .Some(g) } {
+        probe = .Command { command: command.clone(), end, mode: mode.clone(), full: full.clone(), guard: .Some(Guard { end: g.end, loud: g.loud, calm, there }) }
+    }
+}

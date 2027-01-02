@@ -1,0 +1,68 @@
+/// Ctrl-C, a closed terminal and the time limit. Nothing may be left behind.
+namespace bugcut_tests
+
+const ENDLESS: str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) INSERT INTO log SELECT x FROM r WHERE x < 0;\n"
+const LOG: str = "CREATE TABLE log(id INTEGER PRIMARY KEY); INSERT INTO log VALUES(1),(2);"
+
+test "a signal in the middle of a statement ends bugcut within a second" {
+    provide { std.sys.Host } {
+        make("a.db", LOG)?
+        put("m.sql", ENDLESS)?
+        let before = sh("cksum a.db")?.out
+        for signal in ["INT", "TERM", "HUP"] {
+            let from = std.perf.now_ns()
+            let r = sh("\"$$BUGCUT\" a.db --migration m.sql & p=$$!; sleep 1; kill -$signal $$p; wait $$p")?
+            // one second is the sleep, and starting the shell takes a moment
+            let took = (std.perf.now_ns() - from) / 1000000
+            if took > 2200 { std.test.fail_msg("$signal took ${took - 1000} ms") }
+            if r.code != 3 { std.test.fail_msg("$signal: exit code ${r.code}, wanted 3\n${r.out}${r.err}") }
+            holds("stderr", r.err, "stopped")
+        }
+        want("the original", sh("cksum a.db")?.out, before)
+        want("what is left", sh("ls -d case.sql bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "a try that takes too long counts as no bug, and the report says so" {
+    provide { std.sys.Host } {
+        // Only the last rows of a find a partner. Without the index that takes 40,000 times 40,000 looks: far more than a second.
+        let sql = "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX by_k ON a(k); CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER UNIQUE); ${upto(40000)} INSERT INTO a SELECT i, i FROM n; ${upto(200)} INSERT INTO b SELECT i, i * 7 FROM n;"
+        make("a.db", sql)?
+        let before = sh("cksum a.db")?.out
+        let r = migrate(sql, "INSERT INTO b SELECT 1000000 + x.id, 7 FROM a x WHERE EXISTS (SELECT 1 FROM a y WHERE y.k BETWEEN x.k - 39990 AND x.k - 39990) LIMIT 1;\n", "--timeout 1")?
+        ended(r, 1)
+        holds("time limit", line(r, "Time limit"), "so another run can give another case")
+        want("the original", sh("cksum a.db")?.out, before)
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "no temporary folder is left after success, bad input and a failure" {
+    provide { std.sys.Host } {
+        ended(migrate(LOG, "DELETE FROM log;\n", "")?, 1)
+        ended(bugcut("a.db --migration nofile.sql")?, 2)
+        ended(bugcut("m.sql --migration m.sql")?, 2)
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "a full temporary folder is no answer about the bug" {
+    provide { std.sys.Host } {
+        // No file may grow past 200 KB, and the shell ignores the signal for that, so writing fails as on a full disk.
+        make("a.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); ${upto(500)} INSERT INTO t SELECT i, printf('%.100c', 'x') FROM n;")?
+        put("m.sql", "INSERT INTO t(x) SELECT a.x FROM t a, t b LIMIT 20000;\nDELETE FROM t WHERE id = 1;\n")?
+        let r = sh("trap '' XFSZ; ulimit -f 400; \"$$BUGCUT\" a.db --migration m.sql")?
+        ended(r, 2)
+        holds("stderr", r.err, "cannot write in the temporary folder")
+        want("temporary folders", sh("ls -d bugcut-* 2>/dev/null")?.out, "")
+    }
+}
+
+test "a signal during the cutting blames nothing that was still to be cut" {
+    provide { std.sys.Host } {
+        // The sixth run is the first try, and that would take the view away.
+        let r = check("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); CREATE VIEW v AS SELECT edit('x', 'touch pwned') AS w;", "echo x >> runs\n[ $$(wc -l < runs) = 6 ] && { kill -INT $$PPID; sleep 5; }\nsqlite3 \"$$BUGCUT_DB\" \"SELECT 'bug' FROM t\"\n", "--match bug")?
+        ended(r, 3)
+        holds("stderr", r.err, "stopped")
+    }
+}

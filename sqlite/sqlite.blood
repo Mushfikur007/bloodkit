@@ -1,0 +1,179 @@
+/// The real SQLite, compiled in from vendor/sqlite3.c. This is the only native code in bugcut.
+namespace sqlite
+
+/// One connection is used by one thread at a time; only `interrupt` may come from another.
+pub shareable extern service Lib {
+    priv fn libversion() -> std.ffi.CStr = "sqlite3_libversion"
+    priv fn open(path: std.ffi.CStr, @ptr mut out: [u64], flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
+    priv fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn interrupt(db: u64) = "sqlite3_interrupt"
+    priv fn limit(db: u64, what: i32, value: i32) -> i32 = "sqlite3_limit"
+    priv fn db_config(db: u64, op: i32, ...on: i32, out: u64) -> i32 = "sqlite3_db_config"
+    priv fn errmsg(db: u64) -> std.ffi.CStr = "sqlite3_errmsg"
+    priv fn complete(sql: std.ffi.CStr) -> i32 = "sqlite3_complete"
+    priv fn prepare(db: u64, sql: u64, n: i32, @ptr mut out: [u64], @ptr mut tail: [u64]) -> i32 = "sqlite3_prepare_v2"
+    priv fn step(st: u64) -> i32 = "sqlite3_step"
+    priv fn finalize(st: u64) -> i32 = "sqlite3_finalize"
+    priv fn column_count(st: u64) -> i32 = "sqlite3_column_count"
+    priv fn column_text(st: u64, i: i32) -> Option<std.ffi.CStr> = "sqlite3_column_text"
+    priv fn backup_init(dst: u64, dst_name: std.ffi.CStr, src: u64, src_name: std.ffi.CStr) -> u64 = "sqlite3_backup_init"
+    priv fn backup_step(b: u64, pages: i32) -> i32 = "sqlite3_backup_step"
+    priv fn backup_finish(b: u64) -> i32 = "sqlite3_backup_finish"
+    priv fn db_status(db: u64, op: i32, @ptr mut now: [i32], @ptr mut most: [i32], reset: i32) -> i32 = "sqlite3_db_status"
+}
+
+/// What SQLite says when something fails. `code` is SQLite's own, with its extra detail.
+pub struct Error { pub message: str, pub code: i32 }
+
+/// An open database. SQLite's own handle; 0 is none.
+@derive(Copy, Eq)
+pub struct Db { pub raw: u64 }
+
+// Both with SQLITE_OPEN_EXRESCODE, so an error comes with its detail.
+const READ_ONLY: i32 = 0x02000001
+const READ_WRITE_CREATE: i32 = 0x02000006
+const ROW: i32 = 100
+const DONE: i32 = 101
+
+pub fn version() -> str needs { Lib } { Lib.libversion().to_str() ?? "?" }
+
+fn error(db: Db, code: i32) -> Error needs { Lib } { Error { message: Lib.errmsg(db.raw).to_str() ?? "unreadable SQLite error", code } }
+
+/// Opens or makes a database that belongs to bugcut.
+pub fn open(path: str) -> Db needs { Lib } fails { Error } {
+    let db = open_with(path, READ_WRITE_CREATE)?
+    // Write changed pages out at 8 MB instead of SQLite's 80 MB, so memory stays flat. A lost copy is no loss.
+    let _ = query(db, "PRAGMA cache_spill=2000; PRAGMA synchronous=OFF")?
+    db
+}
+
+/// Opens somebody else's database for reading, and waits up to five seconds while another program writes.
+pub fn open_original(path: str) -> Db needs { Lib } fails { Error } {
+    let db = open_with(path, READ_ONLY)?
+    let _ = query(db, "PRAGMA busy_timeout=5000")?
+    db
+}
+
+fn open_with(path: str, flags: i32) -> Db needs { Lib } fails { Error } {
+    let out: [u64; 1] = [0]
+    let rc: i32 = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _ => fail Error { message: "the file name holds a NUL", code: 1 } }
+        Lib.open(c, mut out, flags, .None)
+    }
+    let db = Db { raw: out[0] }
+    if rc != 0 {
+        let why = error(db, rc)
+        close(db)
+        fail why
+    }
+    db
+}
+
+pub fn close(db: Db) needs { Lib } { let _ = Lib.close(db.raw) }
+
+/// Stops the statement that runs on `db` in another thread. Without one it does nothing.
+pub fn interrupt(db: Db) needs { Lib } { if db.raw != 0 { Lib.interrupt(db.raw) } }
+
+/// Copies a whole database, the way it stands at one moment. Between two pieces `go_on` may stop it.
+pub fn copy(from: Db, to: Db, go_on: () -> bool) needs { Lib } fails { Error } {
+    // The open transaction keeps every piece at the same moment.
+    let _ = query(from, "BEGIN; SELECT count(*) FROM sqlite_schema")?
+    let b = Lib.backup_init(to.raw, c"main", from.raw, c"main")
+    if b == 0 { fail error(to, 1) }
+    let rc: i32 = 0
+    while rc == 0 && go_on() { rc = Lib.backup_step(b, 2000) }
+    let _ = Lib.backup_finish(b)
+    if rc != DONE { fail Error { message: "SQLite stopped copying the database with code $rc", code: rc } }
+    let _ = query(from, "COMMIT")?
+}
+
+fn rows_of(db: Db, st: u64) -> Vec<Vec<str>> needs { Lib } fails { Error } {
+    let rows: Vec<Vec<str>> = []
+    let n = Lib.column_count(st)
+    while true {
+        let rc = Lib.step(st)
+        if rc == DONE { break }
+        if rc != ROW {
+            let why = error(db, rc)
+            let _ = Lib.finalize(st)
+            fail why
+        }
+        let row: Vec<str> = []
+        // Text that isn't valid UTF-8 comes back as "?", which no case can be built from.
+        for i in 0..n { row.push(match Lib.column_text(st, i) { .Some(c) => c.to_str() ?? "?", .None => "NULL" }) }
+        rows.push(move row)
+    }
+    let _ = Lib.finalize(st)
+    rows
+}
+
+/// Runs every statement in `sql` and returns the rows of the last one. NULL comes back as "NULL".
+pub fn query(db: Db, sql: str) -> Vec<Vec<str>> needs { Lib } fails { Error } {
+    let rows: Vec<Vec<str>> = []
+    let st: [u64; 1] = [0]
+    let tail: [u64; 1] = [0]
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(sql) catch { _ => fail Error { message: "a statement holds a NUL", code: 1 } }
+        let base = c.as_ptr()
+        let at: u64 = 0
+        while at < sql.len() {
+            let rc = Lib.prepare(db.raw, base + at, -1, mut st, mut tail)
+            if rc != 0 { fail error(db, rc) }
+            if st[0] != 0 { rows = rows_of(db, st[0])? }
+            at = tail[0] - base
+        }
+    }
+    rows
+}
+
+fn whole(sql: str) -> bool needs { Lib } {
+    provide { std.mem.Arena } { let c = std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => return false }; Lib.complete(c) == 1 }
+}
+
+/// Splits a file into statements with SQLite's own sqlite3_complete, before anything runs.
+pub fn split(sql: str) -> Vec<str> needs { Lib } {
+    let b: [u8] = sql
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        // What stands in quotes and comments ends no statement. Passing over it here keeps a long text with many semicolons fast.
+        let c = b[i]
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let end = if c == '[' { ']' } else { c }
+            i += 1
+            while i < b.len() && b[i] != end { i += 1 }
+        } else if c == '-' && next == '-' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if c == '/' && next == '*' {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 1
+        } else if c == ';' {
+            // A trigger holds several semicolons, so SQLite decides.
+            let one = sql[from..i + 1].clone()
+            if whole(one) { out.push(move one); from = i + 1 }
+        }
+        i += 1
+    }
+    let rest = sql[from..sql.len()].trim().clone()
+    if !rest.is_empty() { out.push("$rest\n;") }
+    out
+}
+
+/// Would a COMMIT fail now, because a row misses its parent and the check was put off?
+pub fn owes(db: Db) -> bool needs { Lib } {
+    let now: [i32; 1] = [0]
+    let most: [i32; 1] = [0]
+    Lib.db_status(db.raw, 10, mut now, mut most, 0) == 0 && now[0] != 0
+}
+
+/// Lets a statement open a second file (ATTACH, and VACUUM for its own use) or not.
+pub fn let_attach(db: Db, yes: bool) needs { Lib } { let _ = Lib.limit(db.raw, 7, if yes { 1 } else { 0 }) }
+
+/// Makes a double-quoted name that matches nothing an error. Many SQLite builds read it as text instead,
+/// so after a cut "Album" could quietly become the word Album.
+pub fn names_only(db: Db) needs { Lib } { for op in [1013i32, 1014] { let _ = Lib.db_config(db.raw, op, 0, 0) } }
+
+pub fn triggers(db: Db, on: bool) needs { Lib } { let _ = Lib.db_config(db.raw, 1003, if on { 1 } else { 0 }, 0) }

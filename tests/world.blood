@@ -1,0 +1,91 @@
+/// Runs the real program in a folder of its own, with the plain sqlite3 shells beside it.
+namespace bugcut_tests
+
+pub struct Ran { pub code: u64, pub out: str, pub err: str }
+
+/// Runs a line of shell in the test's own folder.
+pub fn sh(line: str) -> Ran needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.shell_command(line)
+    cmd.cwd = std.sys.temp_dir()
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u64 = match o.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 999 }
+    Ran { code, out: o.stdout.clone(), err: o.stderr.clone() }
+}
+
+pub fn put(name: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${std.sys.temp_dir()}/$name", text)? }
+
+pub fn read(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${std.sys.temp_dir()}/$name")? }
+
+pub fn fixture(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${std.sys.Env.var("BUGCUT_FIXTURES") ?? "tests/fixtures"}/$name")?
+}
+
+/// Builds a database with the plain sqlite3 shell.
+pub fn make(name: str, sql: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    // The stock shell protects the schema and doesn't trust it. A few tests write a broken one, and an app's SQLite trusts it.
+    put("make.sql", ".dbconfig defensive off\nPRAGMA trusted_schema=ON; $sql")?
+    let r = sh("rm -f $name $name-wal $name-shm $name-journal; sqlite3 -bail $name < make.sql")?
+    if r.code != 0 { std.test.fail_msg("could not build $name: ${r.err}") }
+}
+
+/// `n(i)` with the numbers from 1 to `most`, for an INSERT ... SELECT.
+pub fn upto(most: u64) -> str { "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $most)" }
+
+/// Runs bugcut. It finds its temporary folder inside the test's own one.
+pub fn bugcut(args: str) -> Ran needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } { sh("\"$$BUGCUT\" $args")? }
+
+/// Builds a.db and m.sql and runs the migration through bugcut.
+pub fn migrate(sql: str, migration: str, options: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    make("a.db", sql)?
+    put("m.sql", migration)?
+    bugcut("a.db --migration m.sql $options")?
+}
+
+/// What stands behind a label in the report, such as "Where".
+pub fn line(r: Ran, label: str) -> str {
+    for l in r.out.split("\n") { if l.starts_with("$label:") { return l.replace("$label:", "").trim().clone() } }
+    "(no line $label)"
+}
+
+/// Tables, rows and statements of the case, like "2/2/4".
+pub fn size(r: Ran) -> str {
+    let out: Vec<str> = []
+    for part in line(r, "Cut").split(" (")[0].split(" to ") { if out.len() < 9 { out.push(part.split(",")[0].clone()) } }
+    if out.len() < 2 { return line(r, "Cut") }
+    std.text.join(out.slice(1, out.len()), "/")
+}
+
+/// What the case prints in every plain sqlite3 on this machine: they have to agree.
+pub fn shown(case: str) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } fails { std.sys.IoError } {
+    let r = sh("for s in $$BUGCUT_SHELLS; do rm -f new.db; $$s new.db < $case 2>&1 | head -1 | sed -E 's/^.*line [0-9]+: //; s/ \\([0-9]+\\)$$//'; echo; done | grep -v '^$$' | sort -u")?
+    if r.out.trim().contains("\n") { std.test.fail_msg("the shells disagree: ${r.out}") }
+    r.out.trim().clone()
+}
+
+/// The case without its migration, in the same shells.
+pub fn shown_without_migration(case: str) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = sh("sed '/^-- the migration$$/,/^-- what it shows$$/d' $case > without.sql")?
+    shown("without.sql")?
+}
+
+pub fn want(what: str, got: str, expected: str) needs { std.test.Asserts } { if got != expected { std.test.fail_msg("$what\n   got: $got\n  want: $expected") } }
+pub fn holds(what: str, got: str, part: str) needs { std.test.Asserts } { if !got.contains(part) { std.test.fail_msg("$what lacks: $part\n   got: $got") } }
+pub fn lacks(what: str, got: str, part: str) needs { std.test.Asserts } { if got.contains(part) { std.test.fail_msg("$what must not hold: $part\n   got: $got") } }
+
+/// bugcut ended with this exit code.
+pub fn ended(r: Ran, code: u64) needs { std.test.Asserts } { if r.code != code { std.test.fail_msg("exit code ${r.code}, wanted $code\n${r.out}${r.err}") } }
+
+/// Builds a.db and check.sh, and lets bugcut run that script.
+pub fn check(sql: str, script: str, options: str) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    make("a.db", sql)?
+    put("check.sh", script)?
+    bugcut("a.db --check 'exec sh check.sh' $options")?
+}
+
+/// What check.sh says about the case before its migration and after it, each as "text shown? exit code".
+pub fn before_and_after(text: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = sh("rm -f before.db after.db; sed '/^-- the migration$$/,$$d' case.sql | sqlite3 before.db; sqlite3 after.db < case.sql")?
+    (said(sh("BUGCUT_DB=before.db sh check.sh")?, text), said(sh("BUGCUT_DB=after.db sh check.sh")?, text))
+}
+
+fn said(r: Ran, text: str) -> str { "${if r.out.contains(text) || r.err.contains(text) { "shown" } else { "not shown" }}, exit code ${r.code}" }

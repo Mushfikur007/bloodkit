@@ -1,0 +1,123 @@
+/// The report for the user, and the header of the case for everybody else.
+namespace bugcut_tests
+
+/// The report with the time taken out.
+fn timeless(report: str) -> str {
+    let out: Vec<str> = []
+    for l in report.split("\n") {
+        if l.starts_with("Cut:") { out.push("${l.split(" tries, ")[0]} tries, T)") } else { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+test "the whole report for deleted rows" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("0042.sql", fixture("rebuild_users.sql")?)?
+        let r = bugcut("shop.db --migration 0042.sql")?
+        want("report", timeless(r.out), "Problem:           the migration deletes rows from orders (5,000 before, 0 after)
+                   If that is intended, describe the bug with --check instead
+Where:             statement 4, DROP TABLE users
+Also:              order_items (10,000 before, 0 after)
+Gone:              none
+New:               column products.sku
+Changed values:    none
+Mode:              one transaction (the default), foreign keys on
+                   PRAGMA foreign_keys=OFF in the file has no effect there
+SQLite:            3.55.0, legacy_alter_table off, unknown double-quoted names are errors
+Cut:               12 tables to 2, 32,500 rows to 2, 7 statements to 4 (50 tries, T)
+Real values left:  none
+Same shape:        none
+Values in SQL:     none
+Wrote case.sql. Run it with: sqlite3 new.db < case.sql
+")
+        lacks("stdout", r.out, "copying")
+        holds("progress goes to stderr", r.err, "bugcut: ")
+    }
+}
+
+test "the header of the case names versions, damage and values" {
+    provide { std.sys.Host } {
+        make("shop.db", fixture("shop.sql")?)?
+        put("0042.sql", fixture("rebuild_users.sql")?)?
+        let _ = bugcut("shop.db --migration 0042.sql")?
+        want("header", read("case.sql")?.split("PRAGMA foreign_keys=OFF;")[0], "-- Made with bugcut 0.1.0 and SQLite 3.55.0.
+-- The migration deletes rows from orders.
+-- Columns that still hold real values: none
+-- Columns whose made-up values keep the real shape: none
+")
+    }
+}
+
+test "a blob never reaches a case unnamed" {
+    provide { std.sys.Host } {
+        // a blob stands in a case as hex: 5345435245 is SECRE
+        let r = migrate("CREATE TABLE photo(id INTEGER PRIMARY KEY, data BLOB, name TEXT); ${upto(100)} INSERT INTO photo SELECT i, CAST('SECRET' || i AS BLOB), 'n' || (i % 90) FROM n;", "CREATE TABLE p2(id INTEGER PRIMARY KEY, data BLOB, name TEXT UNIQUE);\nINSERT INTO p2 SELECT * FROM photo;\n", "")?
+        ended(r, 1)
+        lacks("the case", read("case.sql")?, "5345435245")
+        want("real values", line(r, "Real values left"), "none")
+    }
+}
+
+test "a value that has to stay is named in the report and in the header" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE plans(id INTEGER PRIMARY KEY, tier TEXT, note TEXT); ${upto(200)} INSERT INTO plans SELECT i, iif(i = 150, 'enterprise-legacy', 'free'), 'SECRET' || i FROM n;"
+        let r = migrate(sql, "CREATE TABLE p2(id INTEGER PRIMARY KEY, tier TEXT CHECK (tier <> 'enterprise-legacy'));\nINSERT INTO p2 SELECT id, tier FROM plans;\n", "")?
+        ended(r, 1)
+        want("real values", line(r, "Real values left"), "plans.tier")
+        holds("header", read("case.sql")?, "-- Columns that still hold real values: plans.tier\n")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
+test "values that only keep their shape have their own list" {
+    provide { std.sys.Host } {
+        // the new table takes nothing but five digits
+        let sql = "CREATE TABLE people(id INTEGER PRIMARY KEY, zip TEXT); ${upto(300)} INSERT INTO people SELECT i, iif(i = 200, '01234', 'SECRET') FROM n;"
+        let r = migrate(sql, "CREATE TABLE p2(id INTEGER PRIMARY KEY, zip TEXT CHECK (zip NOT GLOB '[0-9][0-9][0-9][0-9][0-9]'));\nINSERT INTO p2 SELECT id, zip FROM people;\n", "")?
+        ended(r, 1)
+        want("same shape", line(r, "Same shape"), "people.zip")
+        want("real values", line(r, "Real values left"), "none")
+        let text = read("case.sql")?
+        holds("header", text, "-- Columns that still hold real values: none\n-- Columns whose made-up values keep the real shape: people.zip\n")
+        lacks("the case", text, "01234")
+    }
+}
+
+test "values that hide in SQL are listed with their place, and comments go" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE acct(id INTEGER PRIMARY KEY, phone INTEGER DEFAULT 5550002222, tag BLOB DEFAULT X'5EC2E7', kind TEXT, tier INTEGER CHECK (tier <> 5550003333), rep TEXT DEFAULT SECRETSmith, owner TEXT DEFAULT [SECRET Uddin]); /* SECRET note */ ${upto(900)} INSERT INTO acct SELECT i, 8801700000000 + i, X'0102', 'k' || (i % 890), i, 'SECRET', 'SECRET' FROM n;"
+        let r = migrate(sql, "-- SECRET comment 5550001111\nCREATE TABLE a2(id INTEGER PRIMARY KEY, phone INTEGER, tag BLOB, kind TEXT UNIQUE, tier INTEGER, rep TEXT, owner TEXT);\nINSERT INTO a2 SELECT * FROM acct /* SECRETBLOCK */;\n", "")?
+        ended(r, 1)
+        let text = read("case.sql")?
+        for gone in ["comment", "SECRETBLOCK", "5550001111", "88017"] { lacks("the case", text, gone) }
+        for named in ["5550002222 in table acct", "X'5EC2E7' in table acct", "5550003333 in table acct", "SECRETSmith in table acct", "[SECRET Uddin] in table acct"] { holds("values in SQL", r.out, named) }
+    }
+}
+
+test "values in a trigger and in the migration are listed, whatever their quotes" {
+    provide { std.sys.Host } {
+        let sql = "CREATE TABLE visit(id INTEGER PRIMARY KEY, phone TEXT); CREATE TABLE vip(id INTEGER PRIMARY KEY, phone TEXT NOT NULL); INSERT INTO visit VALUES(1, 'SECRET a'), (2, 'SECRET b'); CREATE TRIGGER mark AFTER UPDATE ON visit BEGIN INSERT INTO vip(phone) SELECT nullif('5550004444', new.phone); END;"
+        let r = migrate(sql, "UPDATE visit SET phone = '5550004444' WHERE id = 2;\n", "")?
+        ended(r, 1)
+        holds("values in SQL", r.out, "'5550004444' in trigger mark, statement 1")
+        lacks("the case", read("case.sql")?, "SECRET")
+    }
+}
+
+test "a value in a unique index is listed with the name of the index" {
+    provide { std.sys.Host } {
+        let r = migrate("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, kind TEXT); INSERT INTO t VALUES(1, 'SECRET', '5550001111'), (2, 'SECRET', 'x'); CREATE UNIQUE INDEX \"Only One\" ON t(a) WHERE kind = '5550001111';", "UPDATE t SET kind = '5550001111';\n", "")?
+        ended(r, 1)
+        holds("values in SQL", r.out, "'5550001111' in index only one, statement 1")
+    }
+}
+
+test "the numbers that an app keeps in the file stay and are listed" {
+    provide { std.sys.Host } {
+        let r = migrate("PRAGMA user_version=3; PRAGMA application_id=77; CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users(email) VALUES('SECRET'),('SECRET');", "CREATE UNIQUE INDEX u ON users(email);\n", "")?
+        ended(r, 1)
+        want("kept numbers", line(r, "Kept numbers"), "user_version 3, application_id 77")
+        holds("the case", read("case.sql")?, "PRAGMA user_version=3;\nPRAGMA application_id=77;\n")
+    }
+}

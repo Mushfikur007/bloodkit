@@ -1,0 +1,42 @@
+/// What one run of bugcut keeps track of, and how it hears of Ctrl-C and of the time limit.
+namespace bugcut
+
+/// Everything that the working thread may touch.
+pub layer Machine = { sqlite.Lib, std.sys.Fs, std.sys.Process }
+
+/// The listening thread and the working thread share this. SQLite works on `db`, at most until `until` (0: no limit).
+@derive(Copy)
+pub struct Line { pub db: sqlite.Db, pub until: u64, pub late: bool, pub stop: bool }
+
+pub struct Run {
+    pub line: std.sync.Shared<std.sync.Mutex<Line>>
+    /// The private temporary folder.
+    pub room: str
+    /// The limit for each try and each run of the command, in nanoseconds.
+    pub limit: u64
+    pub tries: u64
+    /// Tries that hit the limit.
+    pub late: u64
+    /// The user's environment, for their command.
+    pub env: Vec<str>
+    /// Runs of the command so far.
+    pub asked: u64
+    /// The temporary folder takes no more. Then a try that fails says nothing about the problem.
+    pub stuck: bool
+}
+
+pub fn nobody() -> sqlite.Db { sqlite.Db { raw: 0 } }
+
+/// From here to `idle` the listening thread may interrupt SQLite on `db`: after a signal, and after the limit (0: none).
+pub fn busy(run: Run, db: sqlite.Db, limit: u64) {
+    let until = if limit == 0 { 0 } else { std.perf.now_ns() + limit }
+    std.sync.Shared.with_mutex(run.line) { mut l => l.db = db; l.until = until; l.late = false }
+}
+
+/// Does this message of SQLite mean that the disk is full or fails?
+pub fn is_jammed(message: str) -> bool { message == "database or disk is full" || message == "disk I/O error" }
+
+/// Answers whether the limit was hit. After this the database may be closed.
+pub fn idle(run: Run) -> bool { std.sync.Shared.with_mutex(run.line) { mut l => l.db = nobody(); l.until = 0; l.late } }
+
+pub fn stopped(run: Run) -> bool { std.sync.Shared.with_mutex(run.line) { mut l => l.stop } }

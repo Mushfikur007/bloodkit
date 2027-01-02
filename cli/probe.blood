@@ -1,0 +1,135 @@
+/// Does a copy still show the problem? Either the migration does the damage, or the user's command says so.
+namespace bugcut
+
+pub enum Probe {
+    Damage { want: Outcome, mode: Mode }
+    /// `end` is how the command ended on the full copy, `full` what the full run of the migration saw.
+    Command { command: Command, end: std.sys.Exit, mode: Mode, full: Seen, guard: Option<Guard> }
+}
+
+/// The user's command, and the text that it prints when the bug shows.
+pub struct Command { pub line: str, pub text: str }
+
+/// With a migration the same statement has to bring the bug as on the full copy.
+pub struct Guard {
+    /// How the command ended before the migration on the full copy, and whether it wrote to stderr there.
+    pub end: std.sys.Exit
+    pub loud: bool
+    /// The last statement after which the command still found nothing, and the one after which the bug was there. 0: none.
+    pub calm: u64
+    pub there: u64
+}
+
+/// What one run of the command said. `err` is what it wrote to stderr.
+pub enum Said { Shown { end: std.sys.Exit }, Quiet { end: std.sys.Exit, err: str }, Late }
+
+/// Does the problem show at the end of the migration, and does the command say at every earlier point what it has to?
+/// `place` puts a fresh copy at `run.room/work.db`.
+pub fn proves(steps: Vec<Step>, probe: Probe, mut run: Run, place: |mut Run| -> bool) -> bool needs { Machine } {
+    // The end goes first: most tries fail there, and then the earlier points cost nothing.
+    if stopped(run) || run.stuck || !place(mut run) || !shows(steps, probe, mut run) { return false }
+    if probe is .Command { guard: .Some(g), .. } {
+        for p in points(steps, g) { if stopped(run) || !place(mut run) || !agrees(p, steps, probe, mut run) { return false } }
+    }
+    !stopped(run)
+}
+
+/// Does the problem show in the file at `run.room/work.db` after these statements? Uses the file up.
+fn shows(steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    match probe {
+        .Damage { want, mode } => {
+            let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { .. } => return false }
+            let follow: Follow = if !want.error.is_empty() { .Nothing } else if want.losses.len() > 0 { .Table { name: want.losses[0].table.clone() } } else { .Link { link: want.broken[0].link.clone() } }
+            busy(run, db, run.limit)
+            let bad = try {
+                let got = rehearse(db, steps, mode, follow)?
+                if is_jammed(got.error) && got.error != want.error { run.stuck = true }
+                same(want, got) && (mode.names_only || !turned_to_text(want.seen, got.seen, steps))
+            } catch { sqlite.Error { .. } => false }
+            if idle(run) { run.late += 1; bad = false }
+            sqlite.close(db)
+            bad
+        }
+        .Command { command, end, mode, full, .. } => {
+            let seen = nothing_seen(false)
+            if !(apply(steps, mode, false, mut seen, mut run).is_empty()) || (!mode.names_only && turned_to_text(full, seen, steps)) { return false }
+            match ask(command, mut run) { .Shown { end: now } => now == end, .Quiet { .. } => false, .Late => { run.late += 1; false } }
+        }
+    }
+}
+
+/// A point of the migration, after statement `upto`, where the command has to say what it said on the full copy.
+pub struct Point { pub upto: u64, pub there: bool }
+
+fn points(steps: Vec<Step>, g: Guard) -> Vec<Point> {
+    let out: Vec<Point> = [Point { upto: 0, there: false }]
+    if (steps.any { s => s.n <= g.calm }) { out.push(Point { upto: g.calm, there: false }) }
+    if g.there > 0 && (steps.any { s => s.n > g.there }) { out.push(Point { upto: g.there, there: true }) }
+    out
+}
+
+/// Does the command say at this point what it has to? Looks at the file at `run.room/work.db` and uses it up.
+pub fn agrees(p: Point, steps: Vec<Step>, probe: Probe, mut run: Run) -> bool needs { Machine } {
+    let .Command { command, end, mode, guard: .Some(g), .. } = probe else { return false }
+    let seen = nothing_seen(false)
+    if !(apply(steps.filter { s => s.n <= p.upto }, mode, true, mut seen, mut run).is_empty()) { return false }
+    match ask(command, mut run) {
+        .Shown { end: now } => p.there && now == end
+        // A command that crashes has not looked, so its silence says nothing. Behind a pipe only stderr tells.
+        .Quiet { end: now, err } => !p.there && now == g.end && (g.loud || err.is_empty())
+        .Late => { run.late += 1; false }
+    }
+}
+
+/// Runs these statements on the file at `run.room/work.db` for good, so that the command can see the result. With `part`
+/// the migration goes on after them. Answers the error, or "".
+pub fn apply(steps: Vec<Step>, mode: Mode, part: bool, mut seen: Seen, mut run: Run) -> str needs { Machine } {
+    if steps.len() == 0 { return "" }
+    let db = sqlite.open("${run.room}/work.db") catch { sqlite.Error { message, .. } => return message }
+    busy(run, db, run.limit)
+    let why = try {
+        if (migrate(db, steps, mode, part, mut seen) { _ => {} }?) is .Some(b) { b.0.clone() } else { "" }
+    } catch { sqlite.Error { message, .. } => message }
+    if idle(run) { run.late += 1; why = "the time limit" }
+    sqlite.close(db)
+    if is_jammed(why) { run.stuck = true }
+    why
+}
+
+/// Runs the user's command on the file at `run.room/work.db` and uses that file up.
+pub fn ask(command: Command, mut run: Run) -> Said needs { Machine } {
+    // A new name for every run: a process that an earlier run left behind can't change this copy.
+    run.asked += 1
+    let name = "${run.room}/run-${run.asked}"
+    std.sys.Fs.rename("${run.room}/work.db", "$name.db") catch { std.sys.IoError { .. } => return .Quiet { end: .Unknown, err: "?" } }
+    let said = watch(command, name, run) catch { std.sys.IoError { .. } => .Quiet { end: .Unknown, err: "?" } }
+    clear("$name.db")
+    clear("$name.out")
+    clear("$name.err")
+    said
+}
+
+fn watch(command: Command, name: str, run: Run) -> Said needs { Machine } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.line.clone()]
+    let vars = run.env.clone()
+    vars.push("BUGCUT_DB=$name.db")
+    cmd.env = .Some(vars)
+    // No keyboard, and output into files: a process that stays behind can't hold a run up.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "$name.out", append: false }, stderr: .File { path: "$name.err", append: false }, own_group: true, reset_sigpipe: false, detached: false })?
+    let until = std.perf.now_ns() + run.limit
+    let end: Option<std.sys.Exit> = .None
+    while end is .None && !stopped(run) && std.perf.now_ns() < until {
+        end = std.sys.IoChild.wait_within(mut child, 20000000) catch { std.sys.IoError { .. } => .Some(.Unknown) }
+    }
+    if end is .None { std.sys.IoChild.abort(move child); return .Late }
+    let how = std.sys.IoChild.close_exit(move child)?
+    let out = std.text.from_utf8_lossy(std.sys.Fs.read("$name.out")?)
+    let err = std.text.from_utf8_lossy(std.sys.Fs.read("$name.err")?)
+    if out.contains(command.text) || err.contains(command.text) { .Shown { end: how } } else { .Quiet { end: how, err: err.trim().clone() } }
+}
+
+/// "ends with exit code 7", or "is killed by signal 11".
+pub fn ending(end: std.sys.Exit) -> str {
+    match end { .Code { code } => "ends with exit code $code", .Signal { number } => "is killed by signal $number", .Unknown => "ends in an unknown way" }
+}
