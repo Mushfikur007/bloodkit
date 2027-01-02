@@ -1,0 +1,18 @@
+.nav,
+.grab,
+.pause,
+.acts {
+  display: none !important;
+}
+.hero {
+  height: 630px;
+}
+.hero .snip {
+  bottom: 5%;
+}
+.words {
+  padding-top: 40px;
+}
+.words p {
+  font-size: 26px;
+}
