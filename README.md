@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="bugcut. Cut your database down to the bug. 12 tables and 32,500 rows in, 2 tables and 2 rows out." width="100%">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png">
+    <img src="assets/banner.gif" alt="bugcut. Cut your database down to the bug. 12 tables and 32,500 rows in, 2 tables and 2 rows out." width="100%">
+  </picture>
 </p>
 
 <p align="center">
