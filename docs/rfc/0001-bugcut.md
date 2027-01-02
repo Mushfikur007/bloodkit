@@ -65,7 +65,7 @@ These are bad input:
 
 - FILE has its own `BEGIN`, and neither a marker nor `--no-transaction` says that it runs without a transaction.
 - FILE contains `ATTACH` or `VACUUM INTO`. The first could change the original, the second writes the data to another file. A plain `VACUUM` works.
-- FILE holds a command of the `sqlite3` shell, such as `.bail on`, or calls one of its functions `edit`, `writefile` and `load_extension`. The same goes for a view, trigger, table or index that is left in the case and calls one of them, also with `--check` alone. bugcut names it. Whoever loads the case could run it too.
+- FILE holds a command of the `sqlite3` shell, such as `.bail on`, or calls one of its functions `edit`, `writefile`, `load_extension` and `tryeval`. The same goes for a view, trigger, table or index that is left in the case and calls one of them, also with `--check` alone. bugcut names it. Whoever loads the case could run it too.
 - FILE begins a transaction and never commits it. Nothing that it does would stay.
 - With both `--migration` and `--check`, the migration itself fails. Shrink that failure first, with `--migration` alone.
 
@@ -426,6 +426,8 @@ Five open reports from other projects. The rows are made up. ncps ships its migr
   - Warn when the database has a second name (a hard link) and is in WAL mode.
   - Look at the points before and after the statement less often. With `--migration` and `--check` the command runs about twice as often as it would without that rule.
   - Leave a statement out of the case when it changed rows only after the damage was done.
+  - Cut away a `CHECK`, a generated column or an index that calls a function which bugcut doesn't have. Today bugcut stops there, also when the bug doesn't need it.
+  - Look for functions of the `sqlite3` shell also in SQL that a migration writes into `sqlite_schema` by hand. Today bugcut finds such a call only when it runs.
 - **Never:** a table browser, SQL client, data editor, migration runner, linter, server, accounts, telemetry or AI chat.
 
 These five can wait too. None of them protects the original database or private data.

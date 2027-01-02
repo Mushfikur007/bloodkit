@@ -78,7 +78,7 @@ fn no_shell_calls(db: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error 
 
 /// SQLite looked for one of these functions and has none. If no words of the schema call it, the migration does, hidden in a text.
 fn missed(message: str, base: sqlite.Db) needs { sqlite.Lib } fails { End, sqlite.Error } {
-    for f in ["edit", "writefile", "load_extension"] { if message.lower() == "no such function: $f" { no_shell_calls(base)?; fail shell_end("the migration", f) } }
+    for f in SHELL_FUNCTIONS.split(" ") { if message.lower() == "no such function: $f" { no_shell_calls(base)?; fail shell_end("the migration", f) } }
 }
 
 fn unclear(why: str) -> End { End { code: 3, why: "Inconclusive: ${flat(why)}" } }

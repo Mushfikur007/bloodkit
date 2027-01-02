@@ -747,6 +747,17 @@ test "a function of the sqlite3 shell that is cut away stops nothing" {
     }
 }
 
+/// New in the shell of SQLite 3.55.0. It runs SQL from a text, and that can call any of the others.
+const TRYEVAL: str = "tryeval('SELECT writefile(''pwned'', ''x'')')"
+
+test "tryeval() in a migration is bad input" {
+    provide { std.sys.Host } { refused("CREATE TABLE a(id INTEGER PRIMARY KEY);", "SELECT $TRYEVAL;\n", "the migration calls tryeval()")? }
+}
+
+test "tryeval() in a view in the case is bad input" {
+    provide { std.sys.Host } { refused("CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE VIEW v AS SELECT $TRYEVAL AS w FROM a;", "CREATE TABLE v(id);\n", "view v calls tryeval()")? }
+}
+
 test "a call that hides in a text of the migration is found when it runs" {
     provide { std.sys.Host } {
         let sql = "CREATE TABLE log(what TEXT); CREATE VIEW v AS SELECT 1 AS w;"
