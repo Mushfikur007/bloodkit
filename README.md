@@ -82,10 +82,10 @@ Now the cause is easy to see: `DROP TABLE users` also deletes the orders, throug
 **macOS 15 or newer**, Apple silicon
 
 ```sh
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-macos-arm64.tar.gz
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS
-grep macos-arm64 SHA256SUMS | shasum -a 256 -c
-tar xzf bugcut-macos-arm64.tar.gz
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-macos-arm64.tar.gz &&
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &&
+grep macos-arm64 SHA256SUMS | shasum -a 256 -c &&
+tar xzf bugcut-macos-arm64.tar.gz &&
 ./bugcut-macos-arm64/bugcut --version
 ```
 
@@ -93,10 +93,10 @@ tar xzf bugcut-macos-arm64.tar.gz
 <summary><b>Linux on x86_64</b></summary>
 
 ```sh
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-x86_64.tar.gz
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS
-grep linux-x86_64 SHA256SUMS | sha256sum -c
-tar xzf bugcut-linux-x86_64.tar.gz
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-x86_64.tar.gz &&
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &&
+grep linux-x86_64 SHA256SUMS | sha256sum -c &&
+tar xzf bugcut-linux-x86_64.tar.gz &&
 ./bugcut-linux-x86_64/bugcut --version
 ```
 
@@ -106,16 +106,16 @@ tar xzf bugcut-linux-x86_64.tar.gz
 <summary><b>Linux on arm64</b></summary>
 
 ```sh
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-arm64.tar.gz
-curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS
-grep linux-arm64 SHA256SUMS | sha256sum -c
-tar xzf bugcut-linux-arm64.tar.gz
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-arm64.tar.gz &&
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &&
+grep linux-arm64 SHA256SUMS | sha256sum -c &&
+tar xzf bugcut-linux-arm64.tar.gz &&
 ./bugcut-linux-arm64/bugcut --version
 ```
 
 </details>
 
-The third line has to end in `OK`. Then move `bugcut` to a folder on your `PATH`.
+The commands stop if the checksum is wrong. Then move `bugcut` to a folder on your `PATH`.
 
 > [!IMPORTANT]
 > **On a Mac, use `curl` and not the browser.** Apple hasn't checked bugcut, so macOS blocks it when it comes from a browser. [What to do if you used one](docs/usage.md#downloaded-with-a-browser-on-a-mac).
