@@ -29,13 +29,16 @@ blood lint
 | `sqlite/` | SQLite's own source, compiled in. Don't edit `sqlite/vendor` |
 | `tests/` | Tests that run the built program |
 | `tests/fixtures/` | SQL that builds the test databases |
-| `docs/rfc/` | [RFC 0001](docs/rfc/0001-bugcut.md), the rules that the code follows |
+| `docs/rfc/` | [RFC 0001](docs/rfc/0001-bugcut.md), the rules that the code follows, and [RFC 0002](docs/rfc/0002-website.md) for the website |
+| `site/` | The website: plain HTML, CSS and JavaScript, without a build step |
+| `art/` | The code that paints the website's pictures and the README banner |
 
 ## Pull requests
 
 - Write a test that fails without your change.
 - Use made-up data only. No row, name or value from a real database.
 - If the behavior changes, change the RFC and `docs/` too.
+- If the README, `docs/` or the example changes, change `site/index.html` too. `python3 art/check.py` shows where they differ.
 - The tests run on macOS 15, macOS 26, Linux x86_64 and Linux arm64. All four have to pass.
 
 ## Roadmap

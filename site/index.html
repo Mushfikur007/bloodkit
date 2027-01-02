@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>bugcut: cut a SQLite database down to the bug</title>
+  <meta name="description" content="Turn a bug in a big, private database into a small SQL file that anyone can run. Free command-line tool for SQLite on macOS and Linux.">
+  <meta name="theme-color" content="#080d14">
+  <meta property="og:title" content="bugcut">
+  <meta property="og:description" content="Turn a bug in a big, private database into a small SQL file that anyone can run.">
+  <meta property="og:url" content="https://bugcut.vercel.app/">
+  <meta property="og:image" content="https://bugcut.vercel.app/share.png">
+  <!-- The page can't load anything from anywhere else. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="art/icon-32.png">
+  <link rel="preload" href="fonts/Jersey10.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="art/icon-32.png" width="32" height="32" alt="">bugcut</a>
+    <nav id="menu" aria-label="Main">
+      <a href="#run">Example</a>
+      <a href="#how">How it works</a>
+      <a href="#start">Quick start</a>
+      <a href="#data">Your data</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/docs/usage.md">Docs</a>
+    </nav>
+    <a class="btn small" href="https://github.com/Mushfikur007/bugcut">GitHub</a>
+    <button class="burger" type="button" aria-expanded="false" aria-controls="menu">Menu</button>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top">
+  <div class="scene" aria-hidden="true">
+    <picture>
+      <source media="(max-aspect-ratio:4/5)" srcset="scene/tall.png">
+      <img src="scene/wide.png" alt="">
+    </picture>
+    <canvas data-scene="falls"></canvas>
+    <img class="snip" src="art/back.png" alt="">
+  </div>
+  <div class="words">
+    <h1><img src="art/title.png" width="35" height="8" alt="bugcut"></h1>
+    <p>Turn a bug in a big, private database into a small SQL file that anyone can run.</p>
+    <div class="acts">
+      <a class="btn red" href="#install">Install bugcut</a>
+      <a class="btn" href="#run">See a real run</a>
+    </div>
+  </div>
+  <div class="grab">
+    <code translate="no">curl -fLO …/bugcut-macos-arm64.tar.gz</code>
+    <button class="copy" type="button" data-from="p-mac">Copy 5 lines for macOS</button>
+  </div>
+  <button class="pause" type="button">Pause motion</button>
+</section>
+
+<section id="run">
+  <div class="wrap">
+    <div class="head">
+      <h2>A migration that deletes every order</h2>
+      <p>This migration reports no error and <code>integrity_check</code> says <code>ok</code>, but every order is gone. bugcut finds the statement that did it.</p>
+    </div>
+    <div class="win perch">
+      <img class="px" src="art/front.png" width="76" height="84" alt="">
+      <div class="bar"><span>shop.db, 12 tables, 32,500 rows</span><button class="again" type="button">Play again</button></div>
+      <pre class="term" translate="no" tabindex="0" role="group" aria-label="A real run of bugcut 0.1.0"><code>
+        <span class="ln"><span class="red">$</span><span class="hi">bugcut shop.db --migration rebuild_users.sql</span></span>
+        <span class="ln"><span class="key">Problem:           </span><span class="red">the migration deletes rows from orders (5,000 before, 0 after)</span></span>
+        <span class="ln"><span class="key">                   </span><span>If that is intended, describe the bug with --check instead</span></span>
+        <span class="ln"><span class="key">Where:             </span><span class="hi">statement 4, DROP TABLE users</span></span>
+        <span class="ln"><span class="key">Also:              </span><span>order_items (10,000 before, 0 after)</span></span>
+        <span class="ln"><span class="key">Gone:              </span><span>none</span></span>
+        <span class="ln"><span class="key">New:               </span><span>column products.sku</span></span>
+        <span class="ln"><span class="key">Changed values:    </span><span>none</span></span>
+        <span class="ln"><span class="key">Mode:              </span><span>one transaction (the default), foreign keys on</span></span>
+        <span class="ln"><span class="key">                   </span><span>PRAGMA foreign_keys=OFF in the file has no effect there</span></span>
+        <span class="ln"><span class="key">SQLite:            </span><span>3.55.0, legacy_alter_table off, unknown double-quoted names are errors</span></span>
+        <span class="ln"><span class="key">Cut:               </span><span class="hi">12 tables to 2, 32,500 rows to 2, 7 statements to 4 (50 tries, 0.7 s)</span></span>
+        <span class="ln"><span class="key">Real values left:  </span><span>none</span></span>
+        <span class="ln"><span class="key">Same shape:        </span><span>none</span></span>
+        <span class="ln"><span class="key">Values in SQL:     </span><span>none</span></span>
+        <span class="ln"><span class="hi">Wrote case.sql. Run it with: sqlite3 new.db &lt; case.sql</span></span>
+        <span class="ln gap"><span class="red">$</span><span class="hi">sqlite3 new.db &lt; case.sql</span></span>
+        <span class="ln"><span class="red">0 of 1 orders left</span></span>
+      </code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="case" class="deep">
+  <div class="wrap split">
+    <div class="head">
+      <h2>The case you can share</h2>
+      <p>12 tables and 32,500 rows became 2 tables and 2 rows. You can read the file in a minute and paste it into an issue.</p>
+      <p>Now the cause is easy to see: <code>DROP TABLE users</code> also deletes the orders, through <code>ON DELETE CASCADE</code>.</p>
+      <img class="px" src="art/cut-after.png" width="76" height="84" alt="Snip the beetle holds a red block that it has just cut in two">
+    </div>
+    <div class="win">
+      <div class="bar"><span>case.sql</span><button class="copy" type="button">Copy</button></div>
+<pre translate="no" tabindex="0"><code><span class="dim">-- Made with bugcut 0.1.0 and SQLite 3.55.0.</span>
+<span class="dim">-- The migration deletes rows from orders.</span>
+<span class="dim">-- Columns that still hold real values: none</span>
+<span class="dim">-- Columns whose made-up values keep the real shape: none</span>
+<b>PRAGMA</b> foreign_keys=OFF;
+<b>CREATE TABLE</b> users(id INTEGER <b>PRIMARY KEY</b>, name TEXT, email TEXT, created_at TEXT);
+<b>INSERT INTO</b> "users"("id", "name", "email", "created_at") <b>VALUES</b> (1, 'a', 'a', 'a');
+<b>CREATE TABLE</b> orders(id INTEGER <b>PRIMARY KEY</b>, user_id INTEGER <b>NOT NULL</b> <b>REFERENCES</b> users(id) <mark>ON DELETE CASCADE</mark>);
+<b>INSERT INTO</b> "orders"("id", "user_id") <b>VALUES</b> (1, 1);
+<span class="dim">-- the migration</span>
+<b>PRAGMA</b> legacy_alter_table=OFF;
+<b>PRAGMA</b> foreign_keys=ON;
+<b>BEGIN</b>;
+<b>CREATE TABLE</b> __new_users(id INTEGER <b>PRIMARY KEY</b>, name TEXT <b>NOT NULL</b>, email TEXT, created_at TEXT);
+<b>INSERT INTO</b> __new_users(id,name,email,created_at) <b>SELECT</b> id,name,email,created_at <b>FROM</b> users;
+<mark>DROP TABLE users;</mark>
+<b>ALTER TABLE</b> __new_users <b>RENAME TO</b> users;
+<b>COMMIT</b>;
+<span class="dim">-- what it shows</span>
+<b>SELECT</b> count(*) || ' of 1 orders left' <b>FROM</b> "orders";</code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <div class="head">
+      <h2>Six steps from database to bug</h2>
+      <p>A cut stays only if the same bug still shows.</p>
+    </div>
+    <div class="stage" data-step="0">
+      <div class="tabs" aria-hidden="true">
+        <div class="tb keep"><i>users</i><u></u><u></u><u></u><u></u><em>1,000</em></div>
+        <div class="tb keep"><i>orders</i><u></u><u></u><u></u><u></u><em>5,000</em></div>
+        <div class="tb"><i>order_items</i><u></u><u></u><u></u><u></u><em>10,000</em></div>
+        <div class="tb"><i>products</i><u></u><u></u><u></u><u></u><em>500</em></div>
+        <div class="tb"><i>other_0</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_1</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_2</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_3</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_4</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_5</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_6</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+        <div class="tb"><i>other_7</i><u></u><u></u><u></u><u></u><em>2,000</em></div>
+      </div>
+      <img class="px actor" src="art/front.png" width="76" height="84" alt="">
+    </div>
+    <ol class="steps">
+      <li>
+        <button type="button"><b>1</b>Copy</button>
+        <p>bugcut opens the original read-only and works on a private copy.</p>
+      </li>
+      <li>
+        <button type="button"><b>2</b>Look</button>
+        <p>It runs the migration or your command to see the problem first.</p>
+      </li>
+      <li>
+        <button type="button"><b>3</b>Sample</button>
+        <p>It tries a few rows from each table first, because that is often enough.</p>
+      </li>
+      <li>
+        <button type="button"><b>4</b>Cut</button>
+        <p>It removes half, then a quarter, down to single tables, rows, columns and statements. A cut stays only if the same bug still shows.</p>
+      </li>
+      <li>
+        <button type="button"><b>5</b>Swap</button>
+        <p>It replaces real values with made-up ones. A value the bug depends on stays.</p>
+      </li>
+      <li>
+        <button type="button"><b>6</b>Confirm</button>
+        <p>It rebuilds the database from the SQL file and looks for the bug again.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section id="why" class="deep">
+  <div class="wrap split">
+    <div class="head">
+      <h2>What bugcut does for you</h2>
+      <p>bugcut is for bugs that show up only on a real database, one that is too big to read and too private to share.</p>
+    </div>
+    <dl>
+      <div><dt>Finds the damage itself</dt><dd>A migration that fails, loses rows or breaks foreign keys needs no script from you.</dd></div>
+      <div><dt>Takes any bug you can detect</dt><dd>Give it a command that prints a text when the bug shows.</dd></div>
+      <div><dt>Cuts everything</dt><dd>Tables, rows, columns and migration statements.</dd></div>
+      <div><dt>Swaps real values</dt><dd>A real value stays only if the bug needs it, and the report names its column.</dd></div>
+      <div><dt>Leaves the original alone</dt><dd>bugcut opens your database read-only and works on a copy.</dd></div>
+      <div><dt>Checks its own result</dt><dd>It rebuilds the database from the SQL file and looks for the bug again.</dd></div>
+      <div><dt>Is one program</dt><dd>No dependencies, no account and no telemetry.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap split">
+    <div class="head">
+      <h2>Install bugcut 0.1.0</h2>
+      <p>Free and open source, under the MIT license. The commands stop if the checksum is wrong. Then move <code>bugcut</code> to a folder on your <code>PATH</code>.</p>
+      <p class="note"><strong>On a Mac, use <code>curl</code> and not the browser.</strong> Apple hasn't checked bugcut, so macOS blocks it when it comes from a browser. <a href="https://github.com/Mushfikur007/bugcut/blob/main/docs/usage.md#downloaded-with-a-browser-on-a-mac">What to do if you used one</a></p>
+    </div>
+    <div>
+      <div class="tablist" role="tablist" aria-label="Your system">
+        <button role="tab" type="button" id="t-mac" aria-controls="p-mac">macOS</button>
+        <button role="tab" type="button" id="t-x86" aria-controls="p-x86">Linux x86_64</button>
+        <button role="tab" type="button" id="t-arm" aria-controls="p-arm">Linux arm64</button>
+      </div>
+      <div class="pane" id="p-mac" role="tabpanel" aria-labelledby="t-mac">
+        <div class="code">
+          <div class="bar"><span>macOS 15 or newer, Apple silicon</span><button class="copy" type="button" aria-label="Copy: macOS 15 or newer, Apple silicon">Copy</button></div>
+<pre translate="no" tabindex="0"><code>curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-macos-arm64.tar.gz &amp;&amp;
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &amp;&amp;
+grep macos-arm64 SHA256SUMS | shasum -a 256 -c &amp;&amp;
+tar xzf bugcut-macos-arm64.tar.gz &amp;&amp;
+./bugcut-macos-arm64/bugcut --version</code></pre>
+        </div>
+      </div>
+      <div class="pane" id="p-x86" role="tabpanel" aria-labelledby="t-x86">
+        <div class="code">
+          <div class="bar"><span>Linux on x86_64</span><button class="copy" type="button" aria-label="Copy: Linux on x86_64">Copy</button></div>
+<pre translate="no" tabindex="0"><code>curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-x86_64.tar.gz &amp;&amp;
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &amp;&amp;
+grep linux-x86_64 SHA256SUMS | sha256sum -c &amp;&amp;
+tar xzf bugcut-linux-x86_64.tar.gz &amp;&amp;
+./bugcut-linux-x86_64/bugcut --version</code></pre>
+        </div>
+      </div>
+      <div class="pane" id="p-arm" role="tabpanel" aria-labelledby="t-arm">
+        <div class="code">
+          <div class="bar"><span>Linux on arm64</span><button class="copy" type="button" aria-label="Copy: Linux on arm64">Copy</button></div>
+<pre translate="no" tabindex="0"><code>curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/bugcut-linux-arm64.tar.gz &amp;&amp;
+curl -fLO https://github.com/Mushfikur007/bugcut/releases/latest/download/SHA256SUMS &amp;&amp;
+grep linux-arm64 SHA256SUMS | sha256sum -c &amp;&amp;
+tar xzf bugcut-linux-arm64.tar.gz &amp;&amp;
+./bugcut-linux-arm64/bugcut --version</code></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="start" class="deep">
+  <div class="wrap">
+    <div class="head">
+      <h2>Quick start</h2>
+    </div>
+    <div class="two">
+      <div>
+        <h3>A migration that goes wrong</h3>
+        <p>This is the run from the example above, with the same database and the same file.</p>
+        <div class="code">
+          <div class="bar"><span>Terminal</span><button class="copy" type="button" aria-label="Copy: Terminal">Copy</button></div>
+<pre translate="no" tabindex="0"><code>curl -fLO https://raw.githubusercontent.com/Mushfikur007/bugcut/v0.1.0/tests/fixtures/shop.sql
+curl -fLO https://raw.githubusercontent.com/Mushfikur007/bugcut/v0.1.0/tests/fixtures/rebuild_users.sql
+sqlite3 shop.db &lt; shop.sql
+bugcut shop.db --migration rebuild_users.sql
+sqlite3 new.db &lt; case.sql</code></pre>
+        </div>
+      </div>
+      <div>
+        <h3>Any other bug</h3>
+        <p>Write a command that prints a text when the bug shows. It gets the path of each smaller copy in <code>BUGCUT_DB</code>. This one leaves 1 table and 2 rows.</p>
+        <div class="code">
+          <div class="bar"><span>repro.py</span><button class="copy" type="button" aria-label="Copy: repro.py">Copy</button></div>
+<pre translate="no" tabindex="0"><code>import os, sqlite3
+db = sqlite3.connect(os.environ["BUGCUT_DB"])
+if db.execute("SELECT 1 FROM users GROUP BY email HAVING count(*) &gt; 1").fetchone():
+    print("two users share an e-mail address")</code></pre>
+        </div>
+        <div class="code">
+          <div class="bar"><span>Terminal</span><button class="copy" type="button" aria-label="Copy: Terminal">Copy</button></div>
+<pre translate="no" tabindex="0"><code>bugcut shop.db --check "python3 repro.py" --match "two users share an e-mail address"</code></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="data">
+  <div class="wrap split even">
+    <div>
+      <h2>What happens to your data</h2>
+      <ul>
+        <li>bugcut only reads the original database. It refuses a migration that opens another file.</li>
+        <li>bugcut asks for no network access. Your own command runs with your rights, like any other command.</li>
+        <li>bugcut tries to replace every row value, so nothing depends on guessing which columns are private.</li>
+        <li>If the bug needs a real value, that value stays and the report names its column. bugcut never calls a case anonymous.</li>
+        <li>Table names, column names and text inside your SQL stay. The report lists that text.</li>
+        <li>The report describes your real database. It is for you, and the case is for everybody else.</li>
+      </ul>
+      <p class="warn"><strong>Read a case before you share it.</strong></p>
+    </div>
+    <div id="limits">
+      <h2>What bugcut can't do</h2>
+      <ul>
+        <li>It doesn't run on Windows or on Macs with an Intel processor.</li>
+        <li>The migration runs in SQLite 3.55.0, not in the version inside your app.</li>
+        <li>A bug that shows only sometimes ends without an answer.</li>
+        <li>bugcut counts rows. A <code>DELETE</code> that you meant looks like damage, and a wrong value doesn't. <code>--check</code> can describe the bug in both cases.</li>
+      </ul>
+      <p><a href="https://github.com/Mushfikur007/bugcut/blob/main/docs/limits.md">Read all limits</a></p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="end">
+    <div class="scene" aria-hidden="true">
+      <picture><img src="scene/lake.png" alt="" loading="lazy"></picture>
+      <canvas data-scene="lake"></canvas>
+    </div>
+    <div class="words">
+      <h2>Found a bug in bugcut?</h2>
+      <p>Report it, without your database.</p>
+      <div class="acts">
+        <a class="btn red" href="https://github.com/Mushfikur007/bugcut/issues/new?template=bug.yml">Report a bug</a>
+        <a class="btn" href="https://github.com/Mushfikur007/bugcut">View the code</a>
+      </div>
+    </div>
+    <img class="snip" src="art/wave.png" alt="Snip, a red pixel beetle, waves. The blades of a pair of scissors are its jaws and the finger rings are its goggles.">
+  </div>
+  <div class="wrap">
+    <nav aria-label="Footer">
+      <a href="https://github.com/Mushfikur007/bugcut/releases/latest">Release 0.1.0</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/docs/usage.md">Usage</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/docs/limits.md">Limits</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/Mushfikur007/bugcut/blob/main/LICENSE">MIT license</a>
+    </nav>
+    <p class="fine">© 2026 Mushfikur Rahman. bugcut is written in <a href="https://github.com/anomalyco/blood">Blood</a>. It is an independent project and isn't affiliated with the Blood language project.</p>
+  </div>
+</footer>
+<!-- Tells a screen reader that a text is copied -->
+<p class="status" role="status"></p>
+<script src="page.js" defer></script>
+</body>
+</html>

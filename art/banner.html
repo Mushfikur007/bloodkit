@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The README banner, one frame at a time. build.mjs takes the pictures.</title>
+<style>
+  @font-face { font-family: Pixel; src: url(../site/fonts/Jersey10.woff2); size-adjust: 128%; }
+  body { position: relative; width: 427px; height: 147px; margin: 0; overflow: hidden; background: #080d14; }
+  canvas, img { position: absolute; image-rendering: pixelated; }
+  canvas { left: 0; top: 0; }
+  .title { left: 20px; top: 27px; width: 175px; height: 40px; }
+  .snip { left: 268px; bottom: 3px; width: 76px; height: 84px; }
+  p { position: absolute; left: 20px; top: 77px; margin: 0; color: #f1fbf7; font: 13px/1.25 Pixel; }
+  .numbers { top: 102px; color: #9fd6d1; font-size: 11px; }
+  b { color: #ff8c9c; font-weight: 400; }
+</style>
+<canvas width="427" height="147"></canvas>
+<img class="title" src="../site/art/title.png" alt="bugcut">
+<p>Cut your database down to the bug.</p>
+<p class="numbers">In: 12 tables, 32,500 rows<br>Out: <b>2 tables, 2 rows</b></p>
+<img class="snip" src="../site/art/back.png" alt="">
+<script type="module">
+  import { falls } from "./paint.mjs";
+  const picture = falls("banner");
+  const context = document.querySelector("canvas").getContext("2d");
+  const image = context.createImageData(picture.w, picture.h);
+  const snip = document.querySelector(".snip");
+
+  /** Draws one of `frames` pictures. Every color turns a whole number of times, so the last one leads back to the first. */
+  window.frame = (number, frames) => {
+    const palette = [...picture.pal];
+    for (const { lo, n, rate } of picture.cycles) {
+      const turns = Math.max(1, Math.round((rate * frames) / 12 / n));
+      const shift = Math.round((number / frames) * n * turns) % n;
+      for (let i = 0; i < n; i++) palette[lo + ((i + shift) % n)] = picture.pal[lo + i];
+    }
+    picture.px.forEach((color, i) => image.data.set([...palette[color], 255], i * 4));
+    context.putImageData(image, 0, 0);
+    const pose = number >= frames / 2 ? "back-breathe" : "back";
+    if (!snip.src.endsWith(`/${pose}.png`)) snip.src = `../site/art/${pose}.png`;
+    return snip.decode();
+  };
+</script>
