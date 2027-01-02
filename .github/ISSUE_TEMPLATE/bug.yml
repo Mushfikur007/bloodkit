@@ -1,0 +1,56 @@
+name: Bug report
+description: bugcut did something wrong, or stopped when it shouldn't have.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Don't attach your database.** This issue is public.
+
+        bugcut's report names your tables and columns and can quote values. Read it before you paste it here.
+
+        For a security problem, use the [private form](https://github.com/Mushfikur007/bugcut/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `bugcut --version` prints.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The operating system, its version and the processor.
+      placeholder: macOS 15 on Apple silicon, or Ubuntu 24.04 on x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The whole command that you ran. With `--check`, add your script if you can share it.
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Everything that bugcut printed. Replace private names and values first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: case
+    attributes:
+      label: Case file
+      description: The content of `case.sql`, if there is one. Read it first, because it can hold real values.
+      render: sql
