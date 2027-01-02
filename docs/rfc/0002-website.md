@@ -144,7 +144,7 @@ Measured on 2 January 2027 on one Mac, in Chromium.
 | Palette numbers in use, of 256 | 251 | 89 |
 | Pictures a second | 30 | 30 |
 
-- The falls kept their 30 pictures a second in a phone-sized window with the processor slowed down 6 times. No real phone has been tried yet.
+- The falls kept their 30 pictures a second in a phone-sized window with the processor slowed down 6 times. A real phone was checked by hand on the same day.
 - The whole page is about 410 KB on a desktop and 340 KB on a phone, with everything loaded and nothing compressed.
 
 ## Hosting
@@ -169,7 +169,7 @@ A blog, a docs site, a light theme, other languages, a newsletter, a try-it-in-t
 4. Pause, play and copy work with a mouse, by touch and with the keyboard.
 5. With reduced motion, and without JavaScript, the page shows a still scene, and all of its text can be read. With JavaScript, a text may stand behind a tab or a step. Without it, every text shows and no button is there that does nothing.
 6. Nothing is drawn while the scene is off screen or the tab is hidden, and Snip stands still off screen.
-7. The scene runs at its full speed on a real phone.
+7. The scene runs at its full speed on a real phone. Checked by hand by Mushfikur Rahman on 2 January 2027.
 8. No text stands on moving pixels. All text has a contrast of at least 4.5 to 1, and at 320 pixels of width nothing is cut off or has to be scrolled sideways.
 9. The banner is under 300 KB, moves in GitHub's README, and is a still picture for everybody who has asked for less motion.
 10. Snip is the same figure on the page, in the icon and in the README, and the icon is readable at 16 pixels.
@@ -182,13 +182,13 @@ A blog, a docs site, a light theme, other languages, a newsletter, a try-it-in-t
 
 ## How far it is
 
-Checked on 2 January 2027 with the final page on one Mac, in Chromium, Firefox and WebKit.
+Checked on 2 January 2027 with the final page on one Mac, in Chromium, Firefox and WebKit. Mushfikur Rahman also checked it by hand in Safari on the Mac on the same day.
 
 | Item | Result |
 |---|---|
 | 1, 2, 3, 4, 5, 8, 10 | Hold |
 | 6 | Holds, also with another tab in front |
-| 7 | Not checked. It needs a real phone |
+| 7 | Holds. Checked by hand by Mushfikur Rahman on a real phone on 2 January 2027 |
 | 9 | Holds. The banner has 297 KB, moves in GitHub's README and stands still with reduced motion |
 | 11 | Holds in all three browsers. See below |
 | 12 | Holds. The page leaves Ctrl and the wheel to the browser; the zoom itself wasn't tried by hand |
