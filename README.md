@@ -18,6 +18,7 @@
 </p>
 
 <p align="center">
+  <a href="https://bugcut.vercel.app/">Website</a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;

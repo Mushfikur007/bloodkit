@@ -1,6 +1,6 @@
 # RFC 0002: a website for bugcut
 
-**Status:** agreed on 2 January 2027, with the prototype. The page isn't online yet.
+**Status:** agreed on 2 January 2027, with the prototype. The page is online at <https://bugcut.vercel.app/>.
 **Date:** 2 January 2027.
 
 ## Problem
@@ -99,7 +99,7 @@ art/check.py         compares the page with the README, docs/ and the example
 
 Plain HTML, CSS and JavaScript, without a build step. Node and Python are needed only to paint the pictures again. `art/` stays outside `site/`, so it isn't uploaded.
 
-The picture for link previews needs the page's full address, so it is set when the address is known.
+The picture for link previews has the page's full address in `og:image`, because other sites can't use a short one. `og:url` names the page itself.
 
 **Ways to do it**
 
@@ -149,12 +149,12 @@ Measured on 2 January 2027 on one Mac, in Chromium.
 
 ## Hosting
 
-Vercel, with its command line program, on the free plan.
+The page is at <https://bugcut.vercel.app/>, on Vercel's free plan, since 2 January 2027. `site/` was uploaded by hand in the browser with Vercel Drop.
 
+- **To update it:** drop the folder `site/` onto the project in the Vercel dashboard. Nothing updates by itself, not even after a merge.
+- **GitHub isn't connected.** Vercel has no access to the repository.
 - **Is it allowed?** Yes, as long as the page earns no money. The [terms](https://vercel.com/legal/terms) allow the free plan "for your personal or non-commercial use". Ads, sales or a paid version would need another plan.
-- **Is it enough?** The [free plan](https://vercel.com/docs/plans/hobby) includes 100 GB of traffic a month. At 390 KB for a visit, that is about 250,000 visits.
-- **Is the name free?** On 2 January 2027 nothing is deployed at `bugcut.vercel.app`. Somebody can still hold the name without using it. Only creating the project shows that for certain. If it is gone, I ask before I take another name.
-- **GitHub stays out of it.** The upload starts from a copy of `site/` in a folder of its own, so Vercel's program finds no repository to connect to. An update is the same upload again, by hand.
+- **Is it enough?** The [free plan](https://vercel.com/docs/plans/hobby) includes 100 GB of traffic a month. At 410 KB for a visit, that is about 240,000 visits.
 - **Analytics** stay off.
 
 ## Not part of this
@@ -184,9 +184,12 @@ A blog, a docs site, a light theme, other languages, a newsletter, a try-it-in-t
 
 Checked on 2 January 2027 with the final page on one Mac, in Chromium, Firefox and WebKit. Mushfikur Rahman also checked it by hand in Safari on the Mac on the same day.
 
+The browser tests also passed on the real address, in all three browsers: no request to another server, no cookie.
+
 | Item | Result |
 |---|---|
-| 1, 2, 3, 4, 5, 8, 10 | Hold |
+| 1, 2, 3, 5, 8, 10 | Hold |
+| 4 | Holds in the three browsers. Still open: the copy button on a real phone |
 | 6 | Holds, also with another tab in front |
 | 7 | Holds. Checked by hand by Mushfikur Rahman on a real phone on 2 January 2027 |
 | 9 | Holds. The banner has 297 KB, moves in GitHub's README and stands still with reduced motion |
@@ -205,7 +208,7 @@ Checked on 2 January 2027 with the final page on one Mac, in Chromium, Firefox a
 1. The scene, Snip and the README banner are agreed. Done.
 2. A throwaway prototype of the whole page, outside the repository, changed until it is approved.
 3. The final code on a new branch, then the checks above.
-4. Push, pull request and deploy, each with its own yes.
+4. Push, pull request and upload, each with its own yes.
 
 ## Open decisions
 
